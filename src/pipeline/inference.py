@@ -13,7 +13,6 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from src import config
-from src.data_utils.components import Component, K
 from src.data_utils.processing import jwst, other_objects
 from src.data_utils.spectrum_sample import SpectrumSample
 from src.evaluation import plots, report
@@ -21,17 +20,15 @@ from src.model.tnflow import load
 
 warnings.filterwarnings('ignore')
 
-SIZE = "medium"                     # must match the checkpoint
-CHECKPOINT = "tnflow_checkpoint.pt"
+CHECKPOINT = "small_tiny_model_spectra_20261025-065539.pt"
 N_SAMPLES = 5000
 
 # --- Shkuratov (generated) source input: edit for a manual mixture ------------------------
-# name -> (proportion, grain_size_um); names must be Component enum names, proportions ~sum to 1.
+# name -> (proportion, grain_size_um); names must be in the checkpoint's components, proportions ~sum to 1.
 MIXTURE = {
-    "H2O" : (0.35, 10.0),
-    "AC" : (0.28, 45.0),
-    "TTH" : (0.17, 23.0),
-    "CO" : (0.2, 6.0)
+    "H2O" : (0.66, 5.0),
+    "TTH" : (0.27, 6.0),
+    "CO2" : (0.07, 17.0),
 }
 POROSITY = 0.1
 # ------------------------------------------------------------------------------------------
@@ -65,9 +62,12 @@ class _ShkuratovSource:
 
     The forward model is imported lazily, so cana/sdoc load only when this source is selected and
     the JWST / other-object paths pay nothing. The generated sample carries the true composition +
-    grains as its target.
+    grains as its target, laid out over ``components`` (the model's).
     """
     _cache = None
+
+    def __init__(self, components):
+        self.components = components
 
     def _gen(self):
         if _ShkuratovSource._cache is None:
@@ -85,19 +85,19 @@ class _ShkuratovSource:
 
     def process(self):
         lams, refl, _ = self._gen()
-        target = np.zeros(K, dtype=np.float32)
-        grains = np.full(K, np.nan, dtype=np.float32)
+        target = np.zeros(len(self.components), dtype=np.float32)
+        grains = np.full(len(self.components), np.nan, dtype=np.float32)
         for n, (p, g) in MIXTURE.items():
-            k = Component[n].value
+            k = self.components.index(n)
             target[k], grains[k] = p, g
         return [SpectrumSample(lams, refl, target, synthetic=True, grains=grains)]
 
 
 def main():
-    model = load(SIZE, config.PROJECT_ROOT / CHECKPOINT)
+    model = load(config.PROJECT_ROOT / CHECKPOINT)
 
     sources = [("JWST", jwst), ("Other objects", other_objects),
-               ("Shkuratov (generated)", _ShkuratovSource())]
+               ("Shkuratov (generated)", _ShkuratovSource(model.components))]
     print("Choose a spectrum source:")
     src_idx = choose([label for label, _ in sources], prompt="Select a source")
     label, module = sources[src_idx]
@@ -125,14 +125,15 @@ def main():
     true_grains = sample.grains if labelled else None
     print(f"\n===== {name}: posterior (median, 68% & 90% credible intervals) =====")
     print()
-    report.print_modes(comp, grain, true_comp=true_comp, true_grains=true_grains)
+    names = model.components
+    report.print_modes(comp, grain, names, true_comp=true_comp, true_grains=true_grains)
     print()
-    report.print_marginals(comp, true=true_comp, n=10)
+    report.print_marginals(comp, names, true=true_comp, n=10)
     print()
-    report.print_grains(comp, grain, true_grains=true_grains, n=10)
+    report.print_grains(comp, grain, names, true_grains=true_grains, n=10)
 
-    plots.hist_marginals(comp, n=3)
-    plots.hist_grains(comp, grain, n=3)
+    plots.hist_marginals(comp, names, n=3)
+    plots.hist_grains(comp, grain, names, n=3)
     plt.show()
 
 

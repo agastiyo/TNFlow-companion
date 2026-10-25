@@ -6,7 +6,6 @@ Figures written to disk switch to the non-interactive Agg backend; the interacti
 
 import numpy as np
 
-from src.data_utils.components import Component
 from src.evaluation.posterior import grain_draws, order_by_detection
 
 LINE_COLOR, ATTN_COLOR = "#4C72B0", "#C44E52"
@@ -34,8 +33,8 @@ def _axes(axes):
 
 # --------------------------------------------------------------------------- one posterior
 
-def hist_marginals(comp, true=None, n=3):
-    """comp [N, K] -> composition histograms for the top n components. Returns: fig."""
+def hist_marginals(comp, names, true=None, n=3):
+    """comp [N, K], names [K] -> composition histograms for the top n components. Returns: fig."""
     plt = _pyplot()
     fig, axes = plt.subplots(1, n, figsize=(4 * n, 3.5))
     for ax, c in zip(_axes(axes), order_by_detection(comp, n).tolist()):
@@ -43,14 +42,14 @@ def hist_marginals(comp, true=None, n=3):
         if true is not None:
             ax.axvline(true[c], color="r", lw=2, label=f"true = {true[c]:.3f}")
             ax.legend()
-        ax.set_title(f"{Component.decode(c)} marginal")
+        ax.set_title(f"{names[c]} marginal")
         ax.set_xlabel("proportion"); ax.set_ylabel("density")
     fig.tight_layout()
     return fig
 
 
-def hist_grains(comp, grain, n=3):
-    """comp/grain [N, K] -> grain histograms for the top n components. Returns: fig."""
+def hist_grains(comp, grain, names, n=3):
+    """comp/grain [N, K], names [K] -> grain histograms for the top n components. Returns: fig."""
     plt = _pyplot()
     fig, axes = plt.subplots(1, n, figsize=(4 * n, 3.5))
     for ax, c in zip(_axes(axes), order_by_detection(comp, n).tolist()):
@@ -58,7 +57,7 @@ def hist_grains(comp, grain, n=3):
         if g.numel():
             ax.hist(g.cpu().numpy(), bins=40)
             ax.set_xscale("log")
-        ax.set_title(f"{Component.decode(c)} grain")
+        ax.set_title(f"{names[c]} grain")
         ax.set_xlabel("grain size (µm)")
     fig.tight_layout()
     return fig

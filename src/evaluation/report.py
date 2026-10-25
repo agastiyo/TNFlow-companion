@@ -4,26 +4,25 @@ import numpy as np
 import torch
 
 from src.config import SEED
-from src.data_utils.components import Component
 from src.evaluation.posterior import (credible, grain_draws, grain_frequency, modes,
                                       order_by_detection)
 
 
 # --------------------------------------------------------------------------- one spectrum
 
-def print_marginals(comp, true=None, n=5):
-    """comp [N, K] -> print median + 68%/90% CIs for the top n components. true [K] optional."""
+def print_marginals(comp, names, true=None, n=5):
+    """comp [N, K], names [K] -> print median + 68%/90% CIs for the top n components. true [K] optional."""
     print(f"Composition posterior  (top {n} components by detection frequency)")
     print(f"  {'component':>14s}   {'median':>6s}   {'68% CI':^16s}   {'90% CI':^16s}")
     for c in order_by_detection(comp, n).tolist():
         med, (lo68, hi68), (lo90, hi90) = credible(comp[:, c])
         tag = f"   <- TRUE {true[c]:.3f}" if (true is not None and true[c] > 0) else ""
-        print(f"  {Component.decode(c):>14s}   {med:6.3f}   "
+        print(f"  {names[c]:>14s}   {med:6.3f}   "
               f"[{lo68:5.3f}, {hi68:5.3f}]   [{lo90:5.3f}, {hi90:5.3f}]{tag}")
 
 
-def print_grains(comp, grain, true_grains=None, n=5):
-    """comp/grain [N, K] -> print grain median + CIs for the top n components.
+def print_grains(comp, grain, names, true_grains=None, n=5):
+    """comp/grain [N, K], names [K] -> print grain median + CIs for the top n components.
 
     ``freq`` = share of draws containing the component; a low freq means the grain is conditional
     on a rare branch of the composition posterior.
@@ -35,12 +34,12 @@ def print_grains(comp, grain, true_grains=None, n=5):
         med, (lo68, hi68), (lo90, hi90) = credible(grain_draws(grain, c))
         tag = (f"   <- TRUE {true_grains[c]:.1f}"
                if true_grains is not None and torch.isfinite(torch.as_tensor(true_grains[c])) else "")
-        print(f"  {Component.decode(c):>14s}   {freq[c]:6.1%}   {med:8.1f}   "
+        print(f"  {names[c]:>14s}   {freq[c]:6.1%}   {med:8.1f}   "
               f"[{lo68:7.1f}, {hi68:7.1f}]   [{lo90:7.1f}, {hi90:7.1f}]{tag}")
 
 
-def print_modes(comp, grain, true_comp=None, true_grains=None, max_modes=None, seed=SEED):
-    """Print BIC-selected joint comp+grain modes, components above 1% each."""
+def print_modes(comp, grain, names, true_comp=None, true_grains=None, max_modes=None, seed=SEED):
+    """Print BIC-selected joint comp+grain modes, components (names [K]) above 1% each."""
     found = modes(comp, grain, max_modes=max_modes, seed=seed)
     print(f"Found {len(found)} joint mode(s) (BIC-selected, comp+grain) over {len(comp)} samples:")
     for r, m in enumerate(found, 1):
@@ -50,7 +49,7 @@ def print_modes(comp, grain, true_comp=None, true_grains=None, max_modes=None, s
         for c in w.argsort(descending=True).tolist():
             if w[c] <= 0.01:
                 continue
-            s = f"{Component.decode(c)} {w[c]:.2f}"
+            s = f"{names[c]} {w[c]:.2f}"
             if torch.isfinite(g[c]):
                 s += f" ({g[c]:.0f}µm)"
             parts.append(s)
@@ -61,7 +60,7 @@ def print_modes(comp, grain, true_comp=None, true_grains=None, max_modes=None, s
         for c in true_comp.argsort(descending=True).tolist():
             if true_comp[c] <= 0:
                 continue
-            s = f"{Component.decode(c)} {true_comp[c]:.2f}"
+            s = f"{names[c]} {true_comp[c]:.2f}"
             if true_grains is not None:
                 tg = torch.as_tensor(true_grains)
                 if torch.isfinite(tg[c]) and tg[c] > 0:

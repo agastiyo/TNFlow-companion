@@ -24,7 +24,7 @@ from src.config import DATA_DIR as DATA_ROOT
 from src.data_utils.components import Component, DroppedComponentError, K
 from src.data_utils.spectrum_sample import SpectrumSample
 
-DATA_DIR = DATA_ROOT / "train" / "more_shkuratov_080326"
+DATA_DIR = DATA_ROOT / "train" / "tiny_model"
 
 _HEADERS = frozenset({"POROSITY", "COMPONENTS", "SPECTRUM"})
 

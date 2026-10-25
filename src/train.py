@@ -39,15 +39,18 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.manual_seed(SEED)
 
+    # dataset: its components (names and order) fix the model's K
+    data = SpectraDataset(PROJECT_ROOT / DATASET)
+
     # model
-    model = TNFlow(SIZE).to(device)
+    model = TNFlow(data.components, SIZE).to(device)
     if START_CHECKPOINT:
         state = torch.load(PROJECT_ROOT / START_CHECKPOINT, map_location=device)
+        if state["components"] != data.components:
+            raise ValueError(f"{START_CHECKPOINT} components {state['components']} differ from "
+                             f"{DATASET} components {data.components}")
         model.load_state_dict(state["model_state_dict"])
-
-    # dataset
-    data = SpectraDataset(PROJECT_ROOT / DATASET)
-    if not START_CHECKPOINT:
+    else:
         # the grain flow works on standardized log10 grain: mean and std over the train split's
         # present components with a known grain
         rows = data.splits["train"]
@@ -103,7 +106,8 @@ def main():
             best_loss, best_epoch = val_loss, epoch
             best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
             print(f"  new best val loss {best_loss:.3f}")
-        torch.save({"model_state_dict": best_state, "size": SIZE, "dataset": DATASET,
+        torch.save({"model_state_dict": best_state, "size": SIZE, "components": data.components,
+                    "dataset": DATASET,
                     "epoch": best_epoch, "train_loss": train_losses, "val_loss": val_losses}, path)
 
     print(f"Done. Best val loss {best_loss:.3f} at epoch {best_epoch} -> {path}")

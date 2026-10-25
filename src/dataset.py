@@ -16,13 +16,14 @@ needs equal-length rows, so every batch holds spectra of one length, and long sp
 batches (self-attention memory grows as B·L²).
 """
 
+import json
+
 import numpy as np
 import pyarrow.parquet as pq
 import torch
 from sklearn.model_selection import GroupShuffleSplit
 
 from src.config import SEED
-from src.data_utils.components import Component, K
 
 BATCH_SIZE = 724
 ATTN_BUDGET = 300_000_000     # rows per batch are capped at ATTN_BUDGET // L²
@@ -39,9 +40,9 @@ ADD_MAX = 0.04
 LAM_REF = 0.9                 # µm
 
 
-def mixture_id(target) -> str:
+def mixture_id(target, components) -> str:
     """Component-set id: sorted present-component names joined by '+'."""
-    return "+".join(sorted(Component.decode(int(i)) for i in np.nonzero(target)[0]))
+    return "+".join(sorted(components[i] for i in np.nonzero(target)[0]))
 
 
 def proportion_id(target) -> str:
@@ -68,9 +69,19 @@ def _group_shuffle_split(groups, frac):
 
 
 class SpectraDataset:
-    """Every spectrum of a parquet file (columns lams, values, target, grains), split four ways."""
+    """Every spectrum of a parquet file (columns lams, values, target, grains), split four ways.
+
+    ``components`` names the target / grains columns; it comes from the parquet's schema metadata
+    (written by src/data_utils/store.py).
+    """
 
     def __init__(self, path):
+        metadata = pq.read_schema(path).metadata or {}
+        if b"components" not in metadata:
+            raise ValueError(f"{path} has no 'components' metadata; rebuild it with "
+                             f"src.data_utils.store.write")
+        self.components = json.loads(metadata[b"components"])
+        k = len(self.components)
         table = pq.read_table(path, columns=["lams", "values", "target", "grains"])
         cols = {}
         for name in table.column_names:
@@ -80,15 +91,15 @@ class SpectraDataset:
         self.values, self.offsets = cols["values"]
         assert np.array_equal(offsets, self.offsets), "lams and values differ in length"
         self.lengths = np.diff(self.offsets)
-        self.target = cols["target"][0].reshape(-1, K)
-        self.grains = cols["grains"][0].reshape(-1, K)
+        self.target = cols["target"][0].reshape(-1, k)
+        self.grains = cols["grains"][0].reshape(-1, k)
         self.splits = self.make_splits()
         self.rng = np.random.default_rng(SEED)
         print(f"{path}: " + " | ".join(f"{s} {len(r):,}" for s, r in self.splits.items()))
 
     def make_splits(self):
         """{"train", "val", "test", "ood"} -> row indices, rebuilt from SEED."""
-        mixture = np.array([mixture_id(t) for t in self.target], dtype=object)
+        mixture = np.array([mixture_id(t, self.components) for t in self.target], dtype=object)
         group = np.array([m + "/" + proportion_id(t) for m, t in zip(mixture, self.target)],
                          dtype=object)
 

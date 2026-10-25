@@ -7,10 +7,12 @@ Training   minimize E_{p(c, g, x)}[−log q(c, g | x)] over the synthetic corpus
            teacher-forced (conditioned on the true c), see ``nll``.
 Sampling   one draw = composition [K] + grain [K] µm (NaN where that draw lacks the component).
 
-    model = load("medium", "tnflow_checkpoint.pt")
+    model = load("tnflow_checkpoint.pt")
     post = model.posterior(spec, lams)   # encode once
     comp, grain = post.sample(2000)      # (2000, K), (2000, K) tensors; resample freely
 
+K = len(model.components): the component names, in target order, are fixed by the training
+parquet and saved in the checkpoint with the size, so ``load`` needs only the path.
 Everything stays on the model's device. Summaries of the draws live in src/evaluation/posterior.py.
 """
 
@@ -19,7 +21,6 @@ import torch
 import torch.nn as nn
 
 from src.config import SEED
-from src.data_utils.components import K
 from src.model.cnf import CNF, free_to_full_simplex
 from src.model.grain import GrainFlow
 from src.model.tokenizer import NormTokenizer
@@ -45,15 +46,18 @@ class TNFlow(nn.Module):
     Submodule names (tokenizer, transformer, cnf, grain) are the checkpoint's state_dict keys.
     """
 
-    def __init__(self, size: str = "medium"):
+    def __init__(self, components, size: str = "medium"):
         super().__init__()
+        self.components = list(components)
+        self.size = size
+        self.k = len(self.components)
         s = SIZES[size]
         self.tokenizer = NormTokenizer()
         self.transformer = Transformer(self.tokenizer.d_token, s["d_model"], s["n_head"],
                                        s["n_layers"], DROPOUT)
-        self.cnf = CNF(features=K - 1, context=s["d_model"], scale=COMP_SCALE,
+        self.cnf = CNF(features=self.k - 1, context=s["d_model"], scale=COMP_SCALE,
                        transforms=s["transforms"], bins=s["bins"], hidden_features=s["hidden"])
-        self.grain = GrainFlow(context=s["d_model"], embed_dim=GRAIN_EMBED_DIM,
+        self.grain = GrainFlow(self.k, context=s["d_model"], embed_dim=GRAIN_EMBED_DIM,
                                transforms=GRAIN_FLOW["transforms"], bins=GRAIN_FLOW["bins"],
                                hidden_features=GRAIN_FLOW["hidden"])
 
@@ -71,6 +75,8 @@ class TNFlow(nn.Module):
                  (spectrum, component) pairs with a known grain, conditioned on the TRUE c
                  (teacher forcing); 0 when there are none.
         """
+        if target.shape[-1] != self.k:
+            raise ValueError(f"target has {target.shape[-1]} components but the model has K={self.k}")
         comp_nll = -self.cnf.log_prob(context, target[:, :-1]).mean()
         mask = (target > 0) & torch.isfinite(grains)
         g_sum, g_n = self.grain.log_prob(context, target, grains, mask)
@@ -129,8 +135,9 @@ class SimplexPosterior:
             return comp, self.model.grain.sample_grid(self.context, comp)
 
 
-def load(size, path, device="cpu"):
-    """TNFlow of the given size with the weights from a checkpoint file, in eval mode."""
-    model = TNFlow(size).to(device)
-    model.load_state_dict(torch.load(path, map_location=device)["model_state_dict"])
+def load(path, device="cpu"):
+    """TNFlow with the components, size and weights from a checkpoint file, in eval mode."""
+    ckpt = torch.load(path, map_location=device)
+    model = TNFlow(ckpt["components"], ckpt["size"]).to(device)
+    model.load_state_dict(ckpt["model_state_dict"])
     return model.eval()

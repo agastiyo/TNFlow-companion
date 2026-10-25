@@ -13,12 +13,9 @@ from src.simulator.forward import WAVELENGTHS, simulate
 # --- MIXTURE: edit this block for different mixtures ----------------------------------------
 # name -> (proportion, grain_size_um). Names from forward.COMPONENT_LIBRARY; proportions sum to ~1.
 MIXTURE = {
-    "CH3OH": (0.50, 15.3),
-    "H2O" : (0.24, 5.0),
-    "CO2" : (0.10, 15.3),
-    "TrT" : (0.08, 20.8),
-    "AC" : (0.05, 28.2),
-    "CO" : (0.02, 74.2)
+    "H2O" : (0.66, 5.0),
+    "TTH" : (0.27, 6.0),
+    "CO2" : (0.07, 17.0),
 }
 POROSITY = 0.1
 # -------------------------------------------------------------------------------------------

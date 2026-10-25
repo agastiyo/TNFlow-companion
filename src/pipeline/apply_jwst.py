@@ -20,14 +20,12 @@ from pathlib import Path
 import torch
 
 from src import config
-from src.data_utils.components import Component
 from src.data_utils.processing import jwst
 from src.evaluation import plots, report
 from src.evaluation.posterior import modes
 from src.model.grain import PRESENT_THRESH
 from src.model.tnflow import load
 
-SIZE = "medium"                     # must match the checkpoint
 CHECKPOINT = "tnflow_checkpoint.pt"
 N_SAMPLES = 500
 NORM_LAM, NORM_WIN = 0.9, 0.05
@@ -40,11 +38,10 @@ TARGETS = {
     "2004PF115": ("Cliff",      "highest CH3OH band area in the DiSCo sample (0.0074)"),
 }
 
-NAMES = {c.value: c.name for c in Component}
-
 
 def analyze(model, sample):
     """One spectrum -> dict with every mode's composition + per-component detection frequency."""
+    names = model.components
     comp, grain = model.posterior(sample.values, sample.lams, seed=config.SEED).sample(N_SAMPLES)
 
     detect = (comp > PRESENT_THRESH).float().mean(dim=0)   # [K] fraction of draws containing each
@@ -59,7 +56,7 @@ def analyze(model, sample):
             "weight": float(m["weight"]),
             "spread": float(m["spread"]),
             "components": [
-                {"code": int(i), "name": NAMES[int(i)], "proportion": float(c[i]),
+                {"code": int(i), "name": names[int(i)], "proportion": float(c[i]),
                  "grain_um": (float(g[i]) if torch.isfinite(g[i]) else None)}
                 for i in sorted(present, key=lambda j: -float(c[j]))
             ],
@@ -67,14 +64,14 @@ def analyze(model, sample):
     return {
         "n_modes": len(found),
         "modes": out_modes,
-        "detection_frequency": {NAMES[i]: float(detect[i]) for i in range(len(detect))},
+        "detection_frequency": {names[i]: float(detect[i]) for i in range(len(detect))},
     }
 
 
 def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = load(SIZE, config.PROJECT_ROOT / CHECKPOINT, device)
-    out = config.PROJECT_ROOT / "results" / f"jwst_{SIZE}_{Path(CHECKPOINT).stem}"
+    model = load(config.PROJECT_ROOT / CHECKPOINT, device)
+    out = config.PROJECT_ROOT / "results" / f"jwst_{model.size}_{Path(CHECKPOINT).stem}"
     out.mkdir(parents=True, exist_ok=True)
 
     by_desig = dict(zip(jwst.designations(), jwst.process()))

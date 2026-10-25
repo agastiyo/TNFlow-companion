@@ -12,8 +12,6 @@ import torch
 import torch.nn as nn
 import zuko
 
-from src.data_utils.components import K
-
 GRAIN_EPS = 1e-6  # floor for log10 on the grain target
 
 # A composition draw "contains" component k when c_k exceeds this threshold.
@@ -23,10 +21,12 @@ PRESENT_THRESH = 0.01
 class GrainFlow(nn.Module):
     """1-D NSF over standardized log10(grain/µm), conditioned on [context, composition, component embed]."""
 
-    def __init__(self, context: int, embed_dim: int = 16, **flow_kwargs):
+    def __init__(self, n_components: int, context: int, embed_dim: int = 16, **flow_kwargs):
         super().__init__()
-        self.embed = nn.Embedding(K, embed_dim)
-        self.flow = zuko.flows.NSF(features=1, context=context + K + embed_dim, **flow_kwargs)
+        self.k = n_components
+        self.embed = nn.Embedding(n_components, embed_dim)
+        self.flow = zuko.flows.NSF(features=1, context=context + n_components + embed_dim,
+                                   **flow_kwargs)
         self.register_buffer("log_mean", torch.tensor(0.0))
         self.register_buffer("log_std", torch.tensor(1.0))
 
@@ -36,8 +36,9 @@ class GrainFlow(nn.Module):
     def _cond_all(self, c, comp):
         """Conditioning for every (row, component) pair: c [B, d], comp [B, K] -> [B·K, d + K + embed]."""
         b = comp.shape[0]
-        idx = torch.arange(K, device=comp.device).repeat(b)
-        return self._cond(c.repeat_interleave(K, dim=0), comp.repeat_interleave(K, dim=0), idx)
+        idx = torch.arange(self.k, device=comp.device).repeat(b)
+        return self._cond(c.repeat_interleave(self.k, dim=0), comp.repeat_interleave(self.k, dim=0),
+                          idx)
 
     def _standardize(self, grain_um):
         return (torch.log10(grain_um.clamp(min=GRAIN_EPS)) - self.log_mean) / self.log_std
@@ -68,5 +69,5 @@ class GrainFlow(nn.Module):
         n = comp.shape[0]
         cond = self._cond_all(c.reshape(1, -1).expand(n, -1), comp)
         z = self.flow(cond).sample().squeeze(-1)
-        grain = self._destandardize(z).reshape(n, K)
+        grain = self._destandardize(z).reshape(n, self.k)
         return grain.masked_fill(comp <= present_thresh, float("nan"))

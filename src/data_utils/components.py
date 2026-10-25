@@ -126,6 +126,7 @@ class Component(Enum):
 
 
 K = len(set(c.value for c in Component))  # target vector length (aliases share values)
+NAMES = [Component(i).name for i in range(K)]  # canonical name per code
 
 # Assumed grain size (µm) for lab spectra (thin films, no measured grain).
 # Retained for the Tier-2 lab-data path; lab sources are not built into the current dataset.

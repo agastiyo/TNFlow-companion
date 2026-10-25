@@ -37,7 +37,6 @@ from src.model.grain import GRAIN_EPS
 from src.model.tnflow import load
 
 # --- settings ------------------------------------------------------------------------------
-SIZE = "medium"                     # must match the checkpoint
 CHECKPOINT = "tnflow_checkpoint.pt"
 DATASET = "data/spectra.parquet"
 N_SAMPLES = 500                     # posterior draws per spectrum
@@ -108,7 +107,7 @@ def score(model, lams, values, target, true_grains):
 
     tvs = [tv_distance(m["composition"], target) for m in found]
     best = int(np.argmin(tvs))
-    record = dict(mixture=mixture_id(target.cpu().numpy()), n_modes=len(found),
+    record = dict(mixture=mixture_id(target.cpu().numpy(), model.components), n_modes=len(found),
                   top_tv=tvs[0], best_tv=tvs[best],
                   top_grain_dex=mode_grain_dex(found[0], true_grains),
                   best_grain_dex=mode_grain_dex(found[best], true_grains),
@@ -230,11 +229,14 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     # model
-    model = load(SIZE, PROJECT_ROOT / CHECKPOINT, device)
+    model = load(PROJECT_ROOT / CHECKPOINT, device)
 
     # dataset
     data = SpectraDataset(PROJECT_ROOT / DATASET)
-    out = RESULTS_DIR / f"{SIZE}_{Path(DATASET).stem}_{datetime.now():%Y%m%d-%H%M%S}"
+    if data.components != model.components:
+        raise ValueError(f"{DATASET} components {data.components} differ from "
+                         f"{CHECKPOINT} components {model.components}")
+    out = RESULTS_DIR / f"{model.size}_{Path(DATASET).stem}_{datetime.now():%Y%m%d-%H%M%S}"
     out.mkdir(parents=True)
 
     # one untimed pass, so the first timed spectrum doesn't pay one-off setup costs
@@ -263,7 +265,7 @@ def main():
     queries.to_parquet(out / "queries.parquet")
     pits.to_parquet(out / "pits.parquet")
     (out / "metrics.json").write_text(json.dumps(
-        {"size": SIZE, "checkpoint": CHECKPOINT, "dataset": DATASET, "n_samples": N_SAMPLES,
+        {"size": model.size, "checkpoint": CHECKPOINT, "dataset": DATASET, "n_samples": N_SAMPLES,
          "noise": "none", "metrics": metrics}, indent=1))
 
     comp, grain = pits[pits["kind"] == "comp"], pits[pits["kind"] == "grain"]
