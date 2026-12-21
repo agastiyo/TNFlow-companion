@@ -41,19 +41,15 @@ data/
 └── other_objects/
 ```
 
-To rebuild `spectra.parquet` from raw Shkuratov model output (not required): `python -m src.data_utils.store`.
+To generate a new synthetic training corpus from the optical constants in `data/optical-constants/` (not required): `python -m src.data_utils.training_data_generator`.
 
 ## How the code works
 
 Every script is configured by a short block of constants at its top. Edit the block, then run the script from the project root.
 
-**Dataset** (`src/dataset.py`). `SpectraDataset("data/spectra.parquet")` loads the corpus and splits it into train / val / test / ood. `get(split, noise, shuffle)` returns that split's batches, with `noise` set to `"none"` or `"mult_add"`.
+**Dataset** (`src/dataset.py`). `SpectraDataset("data/spectra.parquet")` loads the corpus and splits it into train / val / test. `get(split, noise, shuffle)` returns that split's batches, with `noise` set to `"none"` or `"mult_add"`.
 
-Every spectrum with the same composition (same components, same proportions) lands in the same split. The ood split holds out 8 whole component sets, drawn from the seed. The rest is split 80 / 10 / 10 into train / val / test. The split is rebuilt from the seed every time, so train and test always agree.
-
-| Corpus | train | val | test | ood |
-|--------|-------|-----|------|-----|
-| `spectra.parquet` | 370,369 | 48,376 | 44,156 | 374 |
+The spectra are shuffled one by one and split 80 / 10 / 10 into train / val / test. The split is rebuilt from the seed every time, so train and test always agree.
 
 **Model** (`src/model/`). `TNFlow(size)` with `size` set to `"small"`, `"medium"` or `"large"`. The paper model is `"medium"`. `load(size, path)` builds a model and loads a checkpoint into it.
 
@@ -71,7 +67,7 @@ Set the model size, an optional checkpoint to start from, the dataset path and t
 OMP_NUM_THREADS=1 python -m src.test
 ```
 
-Set the model size, the checkpoint and the dataset path at the top of `src/test.py`. It scores every spectrum of the test and ood splits, clean (no noise) and in file order, with 500 posterior draws each. It prints the Table 1 metrics, the PIT calibration histograms and the per-spectrum timing.
+Set the model size, the checkpoint and the dataset path at the top of `src/test.py`. It scores every spectrum of the test split, clean (no noise) and in file order, with 500 posterior draws each. It prints the Table 1 metrics, the PIT calibration histograms and the per-spectrum timing.
 
 It writes `results/<size>_<dataset>_<timestamp>/`:
 - `metrics.json`
@@ -115,14 +111,14 @@ Each metric is a per-solution error on the test and group-holdout OOD splits (50
 | Path | Description |
 |------|-------------|
 | `src/model/` | The full model. `tnflow.py`: TNFlow, its sizes, the training objective (`nll`), posterior sampling, `load`. `transformer.py`: transformer encoder with query pooling. `tokenizer.py`: (λ, R) to per-channel tokens. `cnf.py`: composition flow on the simplex. `grain.py`: per-component grain-size flow |
-| `src/dataset.py` | `SpectraDataset`: parquet in, train / val / test / ood splits, batches out (with optional noise) |
+| `src/dataset.py` | `SpectraDataset`: parquet in, train / val / test splits, batches out (with optional noise) |
 | `src/train.py` | Training |
-| `src/test.py` | Test + OOD scoring: Table 1 metrics, PIT calibration, timing |
+| `src/test.py` | Test-split scoring: Table 1 metrics, PIT calibration, timing |
 | `src/pipeline/inference.py` | Interactive single-spectrum inference with plots and printed summaries |
 | `src/pipeline/apply_jwst.py` | Apply TNFlow to real JWST DiSCo-TNOs spectra (appendix figure + mode report) |
 | `src/evaluation/` | Helpers for test and inference: posterior summaries and mode search (`posterior.py`), printed reports (`report.py`), figures (`plots.py`) |
-| `src/simulator/` | The Shkuratov forward model (`forward.py`), corpus generation (`generate.py`), plot one spectrum (`plot_one.py`) |
-| `src/data_utils/` | Readers for the bestfit / generated / JWST / other-object spectra (`processing/`), the component enum (`components.py`), `SpectrumSample`, and the corpus builder (`store.py`) |
+| `src/simulator/` | The SDOC/CANA Shkuratov forward model (`forward.py`), plot one spectrum (`plot_one.py`) |
+| `src/data_utils/` | The training-corpus generator (`training_data_generator.py`), readers for the JWST / other-object spectra (`processing/`), the component enum (`components.py`), `SpectrumSample` |
 | `src/config.py` | Project paths and the seed |
 
 ## License

@@ -20,15 +20,13 @@ from src.model.tnflow import load
 
 warnings.filterwarnings('ignore')
 
-CHECKPOINT = "small_tiny_model_spectra_20261025-065539.pt"
+CHECKPOINT = "medium_synthetic_spectra_20261104-063943.pt"
 N_SAMPLES = 5000
 
 # --- Shkuratov (generated) source input: edit for a manual mixture ------------------------
 # name -> (proportion, grain_size_um); names must be in the checkpoint's components, proportions ~sum to 1.
 MIXTURE = {
-    "H2O" : (0.66, 5.0),
-    "TTH" : (0.27, 6.0),
-    "CO2" : (0.07, 17.0),
+    "H2O" : (1.00, 5.0),
 }
 POROSITY = 0.1
 # ------------------------------------------------------------------------------------------
@@ -139,5 +137,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-
 # %%

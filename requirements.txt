@@ -5,6 +5,8 @@ pandas>=2.0
 pyarrow>=14.0
 matplotlib>=3.7
 scikit-learn>=1.3
+scipy>=1.10
+dynesty>=2.1          # nested-sampler baseline (src/baseline/)
 # Shkuratov simulator (src/simulator/). Install these two with --no-deps (see README): their
 # setup.py pulls numba, dask and the deprecated "sklearn" package, none of which src/ needs.
 cana-asteroids @ git+https://github.com/cana-asteroids/cana@afb7b0155cda8578c487d43a1a665f8823486633

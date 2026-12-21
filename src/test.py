@@ -1,4 +1,4 @@
-"""Score a checkpoint on the test and ood splits. Edit the settings below, then run from the
+"""Score a checkpoint on the test split. Edit the settings below, then run from the
 project root:
 
     OMP_NUM_THREADS=1 python -m src.test
@@ -45,7 +45,7 @@ PIT_BINS = 10
 # -------------------------------------------------------------------------------------------
 
 RESULTS_DIR = PROJECT_ROOT / "results"
-SPLITS = {"test": "In-distribution", "ood": "OOD"}
+SPLITS = {"test": "Test"}
 STAGES = ("encode", "sample", "modes")
 
 

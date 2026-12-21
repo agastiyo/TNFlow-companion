@@ -12,6 +12,8 @@ __pycache__/
 # Data — large and raw files excluded, small files tracked
 data/spectra.parquet
 data/train/
+data/optical-constants/*
+!data/optical-constants/README.md
 !data/JWST_DiSCO-TNOs/
 !data/other_objects/
 
