@@ -1,11 +1,12 @@
 """The spectra dataset: one parquet in, train / val / test splits, batches out.
 
-    data = SpectraDataset("data/spectra.parquet")
+    data = SpectraDataset("data/train/synthetic_spectra.parquet")
     for lams, values, target, grains in data.get("train", noise="mult_add", shuffle=True):
         ...   # tensors [B, L] µm, [B, L] reflectance, [B, K] proportions, [B, K] µm (NaN = unknown)
 
-Splits. The spectra are shuffled one by one and split 80 / 10 / 10 into train / val / test. The
-split is rebuilt from SEED every time, so train and test always see the same one.
+Splits. Each spectrum's split is stored in the parquet's ``split`` column, decided once by the
+generator (src/data_utils/training_data_generator.py, SPLITS). Nothing is re-split here, so training
+and testing always use the same split.
 
 Batches. Spectra come at several resolutions (466, 477, ... up to 9601 channels). Self-attention
 needs equal-length rows, so every batch holds spectra of one length, and long spectra get small
@@ -23,20 +24,12 @@ from src.config import SEED
 BATCH_SIZE = 724
 ATTN_BUDGET = 300_000_000     # rows per batch are capped at ATTN_BUDGET // L²
 
-TEST_FRAC = 0.1               # fractions of all spectra
-VAL_FRAC = 0.1
-
 # mult_add noise: R -> R·(1 + ε_mult) + ε_add. Per spectrum σ0 ~ N(0, SIGMA0_MAX) and
 # a ~ N(0, ADD_MAX); per channel ε_mult ~ N(0, 1)·σ0·sqrt(λ / LAM_REF) (grows to the red) and
 # ε_add ~ N(0, 1)·a·median(R).
 SIGMA0_MAX = 0.04
 ADD_MAX = 0.04
 LAM_REF = 0.9                 # µm
-
-
-def mixture_id(target, components) -> str:
-    """Component-set id: sorted present-component names joined by '+'."""
-    return "+".join(sorted(components[i] for i in np.nonzero(target)[0]))
 
 
 def mult_add_noise(values, lams, rng):
@@ -50,10 +43,10 @@ def mult_add_noise(values, lams, rng):
 
 
 class SpectraDataset:
-    """Every spectrum of a parquet file (columns lams, values, target, grains), split three ways.
+    """Every spectrum of a parquet file (columns split, lams, values, target, grains).
 
-    ``components`` names the target / grains columns; it comes from the parquet's schema metadata
-    (written by src/data_utils/store.py).
+    ``components`` names the target / grains columns and ``splits`` maps each split name to its
+    rows; both come from the parquet, as written by src/data_utils/training_data_generator.py.
     """
 
     def __init__(self, path):
@@ -63,6 +56,9 @@ class SpectraDataset:
                              f"src.data_utils.training_data_generator")
         self.components = json.loads(metadata[b"components"])
         k = len(self.components)
+        if "split" not in pq.read_schema(path).names:
+            raise ValueError(f"{path} has no 'split' column; regenerate it with "
+                             f"src.data_utils.training_data_generator")
         table = pq.read_table(path, columns=["lams", "values", "target", "grains"])
         cols = {}
         for name in table.column_names:
@@ -74,16 +70,10 @@ class SpectraDataset:
         self.lengths = np.diff(self.offsets)
         self.target = cols["target"][0].reshape(-1, k)
         self.grains = cols["grains"][0].reshape(-1, k)
-        self.splits = self.make_splits()
+        split = pq.read_table(path, columns=["split"]).column("split").to_numpy(zero_copy_only=False)
+        self.splits = {name: np.nonzero(split == name)[0] for name in ("train", "val", "test")}
         self.rng = np.random.default_rng(SEED)
         print(f"{path}: " + " | ".join(f"{s} {len(r):,}" for s, r in self.splits.items()))
-
-    def make_splits(self):
-        """{"train", "val", "test"} -> row indices, rebuilt from SEED."""
-        rows = np.random.default_rng(SEED).permutation(len(self.target))
-        n_val, n_test = round(VAL_FRAC * len(rows)), round(TEST_FRAC * len(rows))
-        return {"train": np.sort(rows[n_val + n_test:]), "val": np.sort(rows[:n_val]),
-                "test": np.sort(rows[n_val:n_val + n_test])}
 
     def get(self, split, noise="none", shuffle=False):
         """Batches of one split, as (lams, values, target, grains) tensors.

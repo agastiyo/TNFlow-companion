@@ -1,28 +1,29 @@
-''' The components useful for the large model + Optical constant sources (may be more than one)
+'''Synthetic training corpus: optical constants -> Shkuratov spectra -> one parquet, with splits.
 
-Standard RTM sets where available (see data/optical-constants/README.md); * = stand-in until the standard set is in
+THE OPTICAL-CONSTANT DATA IS SEVERELY LIMITED. The grid runs 0.35-5.10 µm, but lab n and k for most TNO ices
+were measured only from ~2 µm (thin films), and a few from ~1 µm. Most of every ice spectrum is therefore the
+transparent-ice assumption, not data; several components rest on one file; and some variants stop partway
+through a band. What each component actually has, under the rules below (``python -m
+src.data_utils.audit_optical_constants`` lists every raw file):
 
-H2O   (Water)           - 1.11 22.00  - Mastrapa et al. (2008, 2009); crystalline 20-150 K, amorphous 15-120 K
-                        - 0.95 2.78   - Grundy & Schmitt (1998), Ih 20-150 K, SSHADE (dropped, see MAX_RED_GAP_UM)
-CO2   (Carbon Dioxide)  - 1.18 5.40   - Quirico & Schmitt (1997), crystalline 179 K + 28 K, SSHADE
-                        - todo        - Hansen (1997) 1.80 333.00 + Hansen (2005) 0.17 1.80 (not public)
-CO    (Carbon Monoxide) - 3.33 6.67   - Gerakines et al. (2023) *
-                        - todo        - Quirico & Schmitt (1997), alpha-CO near-IR (not found on SSHADE)
-N2    (Nitrogen)        - 0.30 5.20   - Grundy et al. (1993), alpha/beta 33-43 K, SSHADE; k = 0 assumed outside bands
+    component  files  measured on the grid (µm)                       grid assumed   source
+    H2O          36   22 x 1.11-5.10, 14 x 0.95-2.77                       34%        Mastrapa+ (2008, 2009); Grundy & Schmitt (1998) Ih
+    CO2           1   1.18-5.10                                            17%        Quirico & Schmitt (1997)
+    CO            2   3.34-5.10                                            63%        Gerakines+ (2023), one 25 K measurement
+    N2            6   5 x 2.06-2.19, 1 x 2.06-4.75 (2.19-3.66 bridged)     88%        Grundy+ (1993)
+    CH4           1   2.00-5.10                                            35%        Gerakines & Hudson (2020); Grundy+ (2002) has no n, skipped
+    CH3OH         2   2.00-5.10                                            35%        Gerakines & Hudson (2020)
+    C2H6         18   2.23-5.10                                            39%        Hudson+ (2014)
+    C2H4         18   2.00-5.10                                            35%        Hudson+ (2014)
+    C2H2         28   14 x 2.00-5.10, 14 x 1.44-2.85                       53%        Hudson+ (2014)
+    NH3           3   1.44-5.10, 2 x 1.67-5.10                             26%        Roser+ (2021); Hudson+ (2022)
+    AC            2   0.35-5.10, only 47 points                             0%        Rouleau & Martin (1991)
+    TTH           1   0.35-5.10, only 36 points                             0%        Khare+ (1984)
+    TrT           4   0.35-5.10 (one from 0.41)                             0%        Drant+ (2026)
+    IT            1   0.35-5.10, only 43 points                             0%        Khare+ (1993)
 
-CH4   (Methane)         - 0.70 5.00   - Grundy et al. (2002), CH4-I 30-90 K, SSHADE; 3.3 um gap + n from Gerakines
-CH3OH (Methanol)        - 2.00 25.00  - Gerakines & Hudson (2020)
-                        - todo        - Brown et al. (1998) near-IR (not found)
-C2H6  (Ethane)          - 2.22 20.00  - Hudson et al. (2014)
-C2H4  (Ethylene)        - 2.00 14.29  - Hudson et al. (2014)
-C2H2  (Acetylene)       - 2.00 20.00  - Hudson et al. (2014) (the 1.43-2.86 sets are dropped, see MAX_RED_GAP_UM)
-NH3   (Ammonia)         - 1.67 15.87  - Hudson et al. (2022)
-                        - 1.43 22.70  - Roser et al. (2021)
-
-AC    (Amorphous Carbon)    - 0.001 253.00 - Rouleau & Martin (1991), AC1 / BE1 (via Cloudy)
-TTH   (Titan Tholin)        - 0.02 920.00  - Khare et al. (1984)
-TrT   (Triton Tholin)       - 0.27 200.00  - Drant et al. (2026), N2:CH4:CO * (Khare 1994 has no published table)
-IT    (Ice Tholin)          - 0.06 40.00   - Khare et al. (1993), ice tholin, C2H6:H2O 1:6
+"grid assumed" is the share of the grid outside a file's measured range, averaged over its files. No ice has
+measured n and k at the 0.9 µm normalization wavelength.
 
 Synthetic training corpus straight from the optical constants in data/optical-constants/ (one folder per
 component, one file per variant; see its README) to one parquet. The files are read as downloaded: NASA OCdb
@@ -34,11 +35,15 @@ variant is extended to the whole grid when loaded (ices transparent outside thei
 so every spectrum has the same wavelengths and the range says nothing about the composition. Spectra come in
 batches of N_PER_BATCH, one batch per mixture size in N_COMPONENTS.
 
+Splits are decided here, not at training time: within every batch the spectra are dealt into train / val /
+test in the proportions of SPLITS (80 / 10 / 10 by default), so each mixture size is split the same way. The
+assignment uses its own random stream, so changing SPLITS never changes the spectra themselves.
+
 The parquet holds one row per spectrum, in the format ``src/dataset.py`` reads: id (``<A+B+...>:<index>``,
-the present components in COMPONENTS order), synthetic, lams, values, target, grains, plus porosity and
-oc_files (the variant used for each present component, same order). target / grains are [K] in COMPONENTS
-order (only the components that have optical constants); the names are a JSON list in the schema metadata
-under "components", the generator settings under "generator".
+the present components in COMPONENTS order), split, synthetic, lams, values, target, grains, plus porosity
+and oc_files (the variant used for each present component, same order). target / grains are [K] in
+COMPONENTS order (only the components that have optical constants); the names are a JSON list in the schema
+metadata under "components", the generator settings (SPLITS included) under "generator".
 
 Run with::
 
@@ -66,27 +71,22 @@ MIN_PROPORTION = 0.01                  # floor on every proportion (Dirichlet dr
 GRAIN_RANGE_UM = (5.0, 100.0)          # log-uniform, drawn per component
 POROSITY_RANGE = (0.1, 0.7)            # uniform, one value per spectrum
 MAX_REDRAWS = 50                       # per spectrum: redraws of variants + parameters before giving up
+SPLITS = {"train": 0.8, "val": 0.1, "test": 0.1}   # share of every batch in each split; must sum to 1
 
 # Wavelength grid (µm), at the JWST PRISM sampling. Every spectrum covers all of it.
 LAM_MIN, LAM_MAX, LAM_STEP = 0.35, 5.10, 0.005
-# Outside a variant's measured range, ices are taken as transparent: k = 0, n held at the nearest measured value
-# (the transparent-ice assumption). The other components (carbon, tholins) absorb everywhere, so they hold both
-# n and k at the nearest measured value instead (only the Drant TrT sets need it, below 0.36 / 0.41 µm).
+# Every optical-constant file goes through the same rules; there are no file-specific exceptions:
+#   1. Only files that give both n and k are used. SSHADE absorption-coefficient spectra (no n) are skipped.
+#   2. SSHADE files keep only their header's valid spectral ranges. Any gap inside a file's measured range is
+#      bridged by linear interpolation.
+#   3. n and k are bin-averaged onto GRID over the measured range; k < 0 (baseline noise) is set to 0.
+#   4. Outside the measured range, ices are transparent (the transparent-ice assumption): k = 0, n held at the
+#      nearest measured value. Carbon and tholins absorb everywhere, so they hold both n and k instead.
+#   5. Inside the Shkuratov model, n is floored at N_MIN.
 ICES = ("H2O", "CO2", "CO", "N2", "CH4", "CH3OH", "C2H6", "C2H4", "C2H2", "NH3")
-# The transparent extension is only safe where the ice has no strong bands. A variant whose data stops more than
-# MAX_RED_GAP_UM short of LAM_MAX is dropped: Grundy & Schmitt's H2O Ih and Hudson's near-IR C2H2 sets end at
-# ~2.8 µm, just before their strong 3 µm fundamentals. CH4 (to 5.00 µm) is kept.
-MAX_RED_GAP_UM = 0.2
-# Shkuratov's reflection approximations break down for n < ~1 (Ri, Rb go negative), which the high-res
-# lab data reach in strong band cores (CO2 4.27 µm: n ~ 0.03). n is floored here inside the model.
+# Shkuratov's reflection approximations break down for n < ~1 (Ri, Rb go negative), which the lab data reach in
+# strong band cores (H2O 2.84-3.11 µm, CO 4.66-4.67 µm, C2H2, C2H6, NH3). n is floored there.
 N_MIN = 1.0
-
-# SSHADE constants measured only in band windows, for ices with no other bands in the grid: k = 0 outside the
-# windows, n at the file's (constant) value. N2 ice absorbs only at 2.15 and 4.3 µm here.
-TRANSPARENT_OUTSIDE_BANDS = ("N2",)
-# SSHADE absorption-coefficient spectra carry no n: n, and k across the saturated band gaps between their valid
-# ranges, come from this thin-film set in <component>/companion/ (strong bands are what thin films measure well).
-ABSCOEF_COMPANION = {"CH4": "Gerakines_2020_ApJ_dataset-8_ice_CH4_1_31K_Crystalline.csv"}
 
 COMPONENTS = ("H2O", "CO2", "CO", "N2", "CH4", "CH3OH", "C2H6", "C2H4", "C2H2", "NH3", "AC", "TTH", "TrT", "IT")
 OC_DIR = DATA_DIR / "optical-constants"
@@ -145,14 +145,12 @@ def _read_rfi(path: Path):
     return lam, n + (code == 2), lam, k
 
 
-def _read_sshade(path: Path, component: str):
-    """SSHADE export (<name>.data.txt + <name>.header.txt) -> (lam_n, n, lam_k, k) in µm.
-
-    Only the header's valid spectral ranges are kept. Absorption-coefficient spectra (no n) get k = α / (4πν),
-    with n, and k across the saturated gaps between valid ranges, from ABSCOEF_COMPANION. Components in
-    TRANSPARENT_OUTSIDE_BANDS get k = 0 outside their measured windows, across the whole grid.
-    """
+def _read_sshade(path: Path):
+    """SSHADE export (<name>.data.txt + <name>.header.txt) -> (lam, n, lam, k) in µm, over the header's valid
+    spectral ranges; None for a spectrum that is not optical constants (e.g. an absorption coefficient, no n)."""
     header = path.with_name(path.name.replace(".data.txt", ".header.txt")).read_text(errors="ignore")
+    if "Spectrum type: optical constants" not in header:
+        return None
     spans = re.search(r"Valid spectral range\(s\): (.*)", header).group(1)
     valid = sorted(tuple(map(float, m)) for m in re.findall(r"([\d.]+)-([\d.]+) cm-1", spans))
     rows = []
@@ -167,26 +165,7 @@ def _read_sshade(path: Path, component: str):
     keep = np.any([(wn >= lo) & (wn <= hi) for lo, hi in valid], axis=0)
     wn, a, b = wn[keep], a[keep], b[keep]
     lam = 1e4 / wn
-
-    if "Spectrum type: absorption coefficient" in header:
-        lam_cn, n_c, lam_ck, k_c = _read_ocdb(OC_DIR / component / "companion" / ABSCOEF_COMPANION[component])
-        k = a / (4 * np.pi * wn)
-        for (_, gap_lo), (gap_hi, _) in zip(valid, valid[1:]):
-            if gap_hi > gap_lo:
-                fill = (lam_ck > 1e4 / gap_hi) & (lam_ck < 1e4 / gap_lo)
-                lam, k = np.concatenate([lam, lam_ck[fill]]), np.concatenate([k, k_c[fill]])
-        order = np.argsort(lam_cn)
-        n = np.interp(lam, lam_cn[order], n_c[order])  # held at the companion's edge value beyond its range
-        return lam, n, lam, k
-
-    n, k = a, b
-    if component in TRANSPARENT_OUTSIDE_BANDS:
-        # k = 0 just outside each window and out past both ends of the grid
-        pad = [1e4 / (hi + 1.0) for _, hi in valid] + [1e4 / (lo - 1.0) for lo, _ in valid] + [0.30, 5.20]
-        lam = np.concatenate([lam, pad])
-        n = np.concatenate([n, np.full(len(pad), np.median(n))])
-        k = np.concatenate([k, np.zeros(len(pad))])
-    return lam, n, lam, k
+    return lam, a, lam, b
 
 
 def _bin_average(x, y):
@@ -210,12 +189,14 @@ def _bin_average(x, y):
 
 
 def load_variant(path: Path, component: str) -> OpticalConstant | None:
-    """One optical-constant file, extended to all of GRID; None if it covers none of GRID, or stops more than
-    MAX_RED_GAP_UM short of LAM_MAX."""
+    """One optical-constant file, extended to all of GRID; None if it has no n, or covers none of GRID."""
     if path.name.endswith(".data.txt"):
-        name, (lam_n, n, lam_k, k) = path.name.removesuffix(".data.txt"), _read_sshade(path, component)
+        name, data = path.name.removesuffix(".data.txt"), _read_sshade(path)
+        if data is None:
+            return None
     else:
-        name, (lam_n, n, lam_k, k) = path.stem, (_read_ocdb if path.suffix == ".csv" else _read_rfi)(path)
+        name, data = path.stem, (_read_ocdb if path.suffix == ".csv" else _read_rfi)(path)
+    lam_n, n, lam_k, k = data
     n, k = _bin_average(lam_n, n), _bin_average(lam_k, np.clip(k, 0.0, None))  # k < 0 is baseline noise
     valid = np.nonzero(np.isfinite(n) & np.isfinite(k))[0]
     if len(valid) == 0:
@@ -223,19 +204,17 @@ def load_variant(path: Path, component: str) -> OpticalConstant | None:
     lo, hi = int(valid[0]), int(valid[-1]) + 1
     if not np.isfinite(n[lo:hi]).all() or not np.isfinite(k[lo:hi]).all():
         raise ValueError(f"{path.name}: gap inside the measured range")
-    if LAM_MAX - GRID[hi - 1] > MAX_RED_GAP_UM:
-        return None
     n[:lo], n[hi:] = n[lo], n[hi - 1]
     k[:lo], k[hi:] = (0.0, 0.0) if component in ICES else (k[lo], k[hi - 1])
     return OpticalConstant(name, n, k, lo, hi)
 
 
-def load_library() -> dict[str, list[OpticalConstant]]:
-    """{component: [variants]} for every component in COMPONENTS with at least one usable file."""
+def load_library(names=COMPONENTS) -> dict[str, list[OpticalConstant]]:
+    """{component: [variants]} for every component in ``names`` with at least one usable file (subfolders too)."""
     library = {}
-    for name in COMPONENTS:
+    for name in names:
         folder = OC_DIR / name
-        paths = sorted([*folder.glob("*.csv"), *folder.glob("*.rfi"), *folder.glob("*.data.txt")])
+        paths = sorted([*folder.rglob("*.csv"), *folder.rglob("*.rfi"), *folder.rglob("*.data.txt")])
         variants = [v for v in (load_variant(p, name) for p in paths) if v is not None]
         if variants:
             library[name] = variants
@@ -298,9 +277,23 @@ def draw_spectrum(rng: np.random.Generator, names: list[str], library):
     raise RuntimeError(f"No valid spectrum for {'+'.join(names)} in {MAX_REDRAWS} draws")
 
 
-def generate(out_path: Path = OUT_PATH, n_per_batch: int = N_PER_BATCH, seed: int = SEED) -> None:
+def assign_splits(rng: np.random.Generator, n: int, splits: dict[str, float] = SPLITS) -> list[str]:
+    """``n`` split names, in the proportions of ``splits`` (rounded; any remainder goes to the first split),
+    in random order."""
+    if not np.isclose(sum(splits.values()), 1.0):
+        raise ValueError(f"split fractions must sum to 1, got {splits}")
+    counts = {name: int(round(frac * n)) for name, frac in splits.items()}
+    first = next(iter(splits))
+    counts[first] += n - sum(counts.values())
+    labels = np.array([name for name, c in counts.items() for _ in range(c)])
+    return labels[rng.permutation(n)].tolist()
+
+
+def generate(out_path: Path = OUT_PATH, n_per_batch: int = N_PER_BATCH, seed: int = SEED,
+             splits: dict[str, float] = SPLITS) -> None:
     """Generate every batch and write them to ``out_path``."""
     rng = np.random.default_rng(seed)
+    split_rng = np.random.default_rng([seed, 1])   # its own stream: SPLITS never changes the spectra
     library = load_library()
     components = [c for c in COMPONENTS if c in library]
     index = {c: i for i, c in enumerate(components)}
@@ -308,7 +301,7 @@ def generate(out_path: Path = OUT_PATH, n_per_batch: int = N_PER_BATCH, seed: in
 
     f32 = pa.list_(pa.float32())
     schema = pa.schema([
-        ("id", pa.string()), ("synthetic", pa.bool_()), ("lams", f32), ("values", f32),
+        ("id", pa.string()), ("split", pa.string()), ("synthetic", pa.bool_()), ("lams", f32), ("values", f32),
         ("target", f32), ("grains", f32), ("porosity", pa.float32()), ("oc_files", pa.list_(pa.string())),
     ]).with_metadata({
         "components": json.dumps(components),
@@ -316,7 +309,7 @@ def generate(out_path: Path = OUT_PATH, n_per_batch: int = N_PER_BATCH, seed: in
             "n_components": N_COMPONENTS, "n_per_batch": n_per_batch, "min_proportion": MIN_PROPORTION,
             "grain_range_um": GRAIN_RANGE_UM, "porosity_range": POROSITY_RANGE, "max_redraws": MAX_REDRAWS,
             "grid_um": [LAM_MIN, LAM_MAX, LAM_STEP], "transparent_ices": ICES,
-            "max_red_gap_um": MAX_RED_GAP_UM, "n_min": N_MIN,
+            "n_min": N_MIN, "splits": splits,
             "seed": seed,
         }),
     })
@@ -341,6 +334,7 @@ def generate(out_path: Path = OUT_PATH, n_per_batch: int = N_PER_BATCH, seed: in
                 rows["target"].append(target); rows["grains"].append(grain_vec)
                 rows["porosity"].append(porosity); rows["oc_files"].append([v.file for v in variants])
                 total += 1
+            rows["split"] = assign_splits(split_rng, n_per_batch, splits)
             writer.write_table(pa.table(rows, schema=schema))
 
     print(f"Wrote {total} spectra, K={len(components)} -> {out_path}")

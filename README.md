@@ -1,57 +1,46 @@
 # TNFlow
 
-Companion repository for the paper: [TNFlow: Amortized Posterior Inference for Trans-Neptunian Object Surface Composition](https://arxiv.org/abs/2609.04305)
+A transformer and conditional neural spline flow that learns to invert the Shkuratov radiative transfer model for TNO surface composition. Given a reflectance spectrum, it returns a multimodal posterior over simplex-valid compositions and per-component grain sizes.
 
-This repository contains the code and pretrained model needed to reproduce the results reported in the paper. It is not an official release of TNFlow.
-
-TNFlow is a transformer and conditional neural spline flow that learns to invert the Shkuratov radiative transfer model for TNO surface composition. Given a reflectance spectrum, it returns a full multimodal posterior over simplex-valid compositions and grain sizes in under a second on CPU. The model is trained entirely on synthetic spectra (463,275 Shkuratov mixtures over 20 surface components) and generalizes to unseen combinations of known components. Qualitative tests on real JWST spectra reveal a sim-to-real gap that future work will address.
+The initial version is described in [arXiv:2609.04305](https://arxiv.org/abs/2609.04305). The code and checkpoint behind that paper are at commit `85e61c3`; this branch has moved on (new optical constants, K = 14 components), so its numbers differ from the paper's.
 
 ## Requirements
 
-Python 3.10+ is required. CUDA is optional (CPU inference takes ~0.7 s per object).
+Python 3.10+. CUDA is optional; inference runs on CPU.
 
 ```
-pip install $(grep -v -e '^#' -e 'cana' requirements.txt)
-pip install --no-deps -r requirements.txt
+pip install -r requirements.txt
 ```
-
-The first line installs everything except the simulator packages. The second adds [CANA](https://github.com/cana-asteroids/cana) and [SDOC](https://github.com/cana-asteroids/sdoc), pinned to commits, without their declared dependencies (numba, dask and the deprecated `sklearn` package, none of which this code needs; `src/simulator/forward.py` stubs out numba). They are needed only to generate new spectra (`src/simulator/`); training and testing use the pre-built corpus.
-
-## Data
-
-Small data files are included in the repository:
-
-| File | Description | Size |
-|------|-------------|------|
-| `data/JWST_DiSCO-TNOs/` | Real JWST spectra for the transfer experiment (Appendix C) | 1.6 MB |
-| `data/other_objects/` | Pholus, Quaoar, Iapetus spectra for inference demo | 180 KB |
-
-The training corpus is hosted on Zenodo:
-
-| File | Description | Size | Download |
-|------|-------------|------|----------|
-| `spectra.parquet` | Pre-built synthetic training corpus (463,275 spectra) | 827 MB | [Zenodo](https://doi.org/10.5281/zenodo.22240289) |
-
-Download `spectra.parquet` and place it in `data/`:
-
-```
-data/
-├── spectra.parquet        ← download from Zenodo
-├── JWST_DiSCO-TNOs/
-└── other_objects/
-```
-
-To generate a new synthetic training corpus from the optical constants in `data/optical-constants/` (not required): `python -m src.data_utils.training_data_generator`.
-
-## How the code works
 
 Every script is configured by a short block of constants at its top. Edit the block, then run the script from the project root.
 
-**Dataset** (`src/dataset.py`). `SpectraDataset("data/spectra.parquet")` loads the corpus and splits it into train / val / test. `get(split, noise, shuffle)` returns that split's batches, with `noise` set to `"none"` or `"mult_add"`.
+## Data
 
-The spectra are shuffled one by one and split 80 / 10 / 10 into train / val / test. The split is rebuilt from the seed every time, so train and test always agree.
+**Raw data: the optical constants** in `data/optical-constants/`, one folder per component, one file per variant (sources in its README). They are read as downloaded and never modified.
 
-**Model** (`src/model/`). `TNFlow(size)` with `size` set to `"small"`, `"medium"` or `"large"`. The paper model is `"medium"`. `load(size, path)` builds a model and loads a checkpoint into it.
+**Audit them** (wavelength range and number of data points of every file, grouped by component):
+
+```
+python -m src.data_utils.audit_optical_constants
+```
+
+**The optical-constant data is severely limited.** The spectra span 0.35–5.10 µm, but lab n and k for most TNO ices exist only from ~2 µm (a few from ~1 µm). Outside a file's measured range the generator treats ices as transparent (k = 0, n held at the edge value), so 26–88% of most ice spectra is that assumption, not data (CO 63%, N2 88%). CO2, CH4, TTH and IT rest on a single file each, and some H2O and C2H2 files stop before the 3 µm band. The generator's docstring has the table per component. This is a known limitation of the model, accepted until more laboratory optical constants exist.
+
+The generator applies the same rules to every file: only files with both n and k are used; SSHADE files keep their header's valid ranges; values are bin-averaged onto the grid; ices are transparent outside their measured range (carbon and tholins hold their edge values); and n is floored at 1 inside the Shkuratov model, whose reflection terms break below that.
+
+**Generate the training corpus** from them:
+
+```
+python -m src.data_utils.training_data_generator
+```
+
+This writes `data/train/synthetic_spectra.parquet`: one row per spectrum, keyed by an id of its components (`H2O+CO2:0004711`). Each spectrum's split is decided here and stored in its `split` column, in the proportions set by `SPLITS` at the top of the generator (train / val / test = 80 / 10 / 10 by default, the same within every mixture size). Training and testing read these splits; nothing is re-split later.
+
+Real spectra, used only at inference: `data/JWST_DiSCO-TNOs/` (JWST DiSCo-TNOs PRISM) and `data/other_objects/` (Pholus, Quaoar, Iapetus).
+
+## Model
+
+`src/model/`: `TNFlow(components, size)`, with `size` = `"small"`, `"medium"` or `"large"`. A tokenizer turns (λ, R) into per-channel tokens, a transformer pools them into a context vector, and two flows give the composition (on the simplex) and each present component's grain size. `load(path)` rebuilds a model from a checkpoint, which stores its components and size.
 
 ## Training
 
@@ -59,70 +48,53 @@ The spectra are shuffled one by one and split 80 / 10 / 10 into train / val / te
 python -m src.train
 ```
 
-Set the model size, an optional checkpoint to start from, the dataset path and the training settings at the top of `src/train.py`. Each epoch trains on the train split (shuffled, freshly noised), computes the loss on the val split (noised, not shuffled), and steps the learning rate on the val loss. The checkpoint is written to `checkpoints/<size>_<dataset>_<timestamp>.pt`. Every epoch it is rewritten with the weights from the best val epoch so far, plus the train and val loss curves. The paper's model was trained on a single NVIDIA RTX 6000 Ada GPU (48 GB).
+Each epoch trains on the train split (shuffled, freshly noised), scores the val split, and steps the learning rate on the val loss. It reports the average loss and the Top-N accuracy for train and val. A run writes two files, named `<size>_<dataset>_<timestamp>`, to `checkpoints/`:
 
-## Testing
+- `.pt`: the best-val weights so far and the four curves, rewritten every epoch
+- `.log`: everything the run prints, verbatim
 
-```
-OMP_NUM_THREADS=1 python -m src.test
-```
+Training runs on a GPU (DAW or Colab: `colab/train_colab.ipynb`), not on a laptop.
 
-Set the model size, the checkpoint and the dataset path at the top of `src/test.py`. It scores every spectrum of the test split, clean (no noise) and in file order, with 500 posterior draws each. It prints the Table 1 metrics, the PIT calibration histograms and the per-spectrum timing.
+**Top-N accuracy**: the share of spectra whose N highest-ranked components are exactly the N components present. Components are ranked by how often a posterior draw contains them (above 1%).
 
-It writes `results/<size>_<dataset>_<timestamp>/`:
-- `metrics.json`
-- `queries.parquet`: one row per spectrum
-- `pits.parquet`: one row per scored component
-- `pit_histograms.png` and `pit_trace_histograms.png`
-
-The full test split takes several hours on CPU.
-
-On macOS, if testing hangs during mode fitting, keep `OMP_NUM_THREADS=1`. PyTorch and scikit-learn can load two different OpenMP runtimes, which can deadlock scikit-learn's k-means.
-
-## Reproduction
+## Evaluation
 
 ```
-bash reproduce.sh
+python -m src.test
 ```
 
-This runs `src.test` (Table 1 and the PIT figures), then `src.pipeline.apply_jwst`. `apply_jwst` applies the model to real JWST DiSCo-TNOs spectra, one bowl, one double-dip and one cliff exemplar, and writes the appendix figure and the mode report to `results/`. Both scripts use the checkpoint named at their top. The default is the paper checkpoint, `tnflow_checkpoint.pt`.
+Scores every test-split spectrum (clean, 500 posterior draws each) and reports:
 
-For interactive single-spectrum inference with plots: `python -m src.pipeline.inference`.
+- Top-N accuracy (overall and by number of components present)
+- PIT histograms for composition and log grain size: flat when calibrated, U-shaped when overconfident
+- sharpness: the mean distance between two composition draws
 
-## Results
+It writes `results/<checkpoint>_<timestamp>/`: `metrics.json`, `queries.parquet` (one row per spectrum), `pits.parquet` (one row per scored component) and `pit_histograms.png`.
 
-These are the paper (V1) numbers for the paper checkpoint, on noised queries and 5,000 test spectra. `src/test.py` now scores clean spectra over the full test split, so its numbers will differ.
+## Use
 
-Each metric is a per-solution error on the test and group-holdout OOD splits (500 posterior draws per query, joint composition + grain BIC-GMM mode search). The top mode is the highest-weight mode; the best mode is the mode closest to the target composition in total-variation distance.
+```
+OMP_NUM_THREADS=1 python -m src.pipeline.inference
+```
 
-| Metric | Test (*n* = 5,000) | OOD (*n* = 374) |
-|--------|-------------------|-----------------|
-| Top-mode comp. TV | 0.149 ± 0.125 | 0.156 ± 0.091 |
-| Best-mode comp. TV | 0.121 ± 0.098 | 0.132 ± 0.080 |
-| Top-mode grain (dex) | 0.242 ± 0.212 | 0.279 ± 0.162 |
-| Best-mode grain (dex) | 0.253 ± 0.201 | 0.283 ± 0.161 |
-| Top mode = best (%) | 67.7 | 60.4 |
-| Mean mode count | 2.50 | 2.64 |
-| Multimodal (%) | 88.9 | 91.7 |
-| Posterior sharpness | 0.203 ± 0.106 | 0.228 ± 0.066 |
+An interactive notebook (VS Code cells): pick a JWST spectrum, another object or a generated Shkuratov mixture (the `MIXTURE` block), then see the spectrum, its attention weights, the posterior modes, the marginals and the grain sizes. Keep `OMP_NUM_THREADS=1` on macOS: PyTorch and scikit-learn load two OpenMP runtimes, which can deadlock the mode fit.
 
-## Source File Index
+## Source files
 
 | Path | Description |
 |------|-------------|
-| `src/model/` | The full model. `tnflow.py`: TNFlow, its sizes, the training objective (`nll`), posterior sampling, `load`. `transformer.py`: transformer encoder with query pooling. `tokenizer.py`: (λ, R) to per-channel tokens. `cnf.py`: composition flow on the simplex. `grain.py`: per-component grain-size flow |
-| `src/dataset.py` | `SpectraDataset`: parquet in, train / val / test splits, batches out (with optional noise) |
+| `src/data_utils/audit_optical_constants.py` | Range and point count of every optical-constant file |
+| `src/data_utils/training_data_generator.py` | Optical constants → Shkuratov spectra → the training parquet, with splits |
+| `src/data_utils/processing/` | Readers for the JWST and other-object spectra |
+| `src/data_utils/spectrum_sample.py` | `SpectrumSample`: one spectrum and, if known, its composition |
+| `src/dataset.py` | `SpectraDataset`: the parquet's splits, in batches (with optional noise) |
+| `src/model/` | `tnflow.py` (the model, its sizes, the loss, sampling, `load`), `tokenizer.py`, `transformer.py`, `cnf.py` (composition flow), `grain.py` (grain flow) |
 | `src/train.py` | Training |
-| `src/test.py` | Test-split scoring: Table 1 metrics, PIT calibration, timing |
-| `src/pipeline/inference.py` | Interactive single-spectrum inference with plots and printed summaries |
-| `src/pipeline/apply_jwst.py` | Apply TNFlow to real JWST DiSCo-TNOs spectra (appendix figure + mode report) |
-| `src/evaluation/` | Helpers for test and inference: posterior summaries and mode search (`posterior.py`), printed reports (`report.py`), figures (`plots.py`) |
-| `src/simulator/` | The SDOC/CANA Shkuratov forward model (`forward.py`), plot one spectrum (`plot_one.py`) |
-| `src/data_utils/` | The training-corpus generator (`training_data_generator.py`), readers for the JWST / other-object spectra (`processing/`), the component enum (`components.py`), `SpectrumSample` |
+| `src/test.py` | Test-split scoring |
+| `src/evaluation/` | `metrics.py` (Top-N, PIT, sharpness), `posterior.py` (posterior summaries, mode search), `report.py` and `plots.py` (inference output) |
+| `src/pipeline/inference.py` | Interactive single-spectrum inference |
 | `src/config.py` | Project paths and the seed |
 
 ## License
 
 Code: MIT
-
-Data (`spectra.parquet`): [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/)
