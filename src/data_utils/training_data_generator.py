@@ -35,9 +35,11 @@ variant is extended to the whole grid when loaded (ices transparent outside thei
 so every spectrum has the same wavelengths and the range says nothing about the composition. Spectra come in
 batches of N_PER_BATCH, one batch per mixture size in N_COMPONENTS.
 
-Splits are decided here, not at training time: within every batch the spectra are dealt into train / val /
-test in the proportions of SPLITS (80 / 10 / 10 by default), so each mixture size is split the same way. The
-assignment uses its own random stream, so changing SPLITS never changes the spectra themselves.
+Splits are decided here, not at training time (SPLITS, 80 / 10 / 10 by default). The test set holds unseen
+mixtures: 10% of the component combinations of each mixture size are held out, and every spectrum of a held-out
+combination goes to test, so train and val never contain that set of components. The remaining spectra are dealt
+into train and val at random. The assignment uses its own random stream, so changing SPLITS never changes the
+spectra themselves.
 
 The parquet holds one row per spectrum, in the format ``src/dataset.py`` reads: id (``<A+B+...>:<index>``,
 the present components in COMPONENTS order), split, synthetic, lams, values, target, grains, plus porosity
@@ -55,6 +57,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
+from itertools import combinations
 from pathlib import Path
 
 import numpy as np
@@ -71,7 +74,7 @@ MIN_PROPORTION = 0.01                  # floor on every proportion (Dirichlet dr
 GRAIN_RANGE_UM = (5.0, 100.0)          # log-uniform, drawn per component
 POROSITY_RANGE = (0.1, 0.7)            # uniform, one value per spectrum
 MAX_REDRAWS = 50                       # per spectrum: redraws of variants + parameters before giving up
-SPLITS = {"train": 0.8, "val": 0.1, "test": 0.1}   # share of every batch in each split; must sum to 1
+SPLITS = {"train": 0.8, "val": 0.1, "test": 0.1}   # test: share of the component combinations; must sum to 1
 
 # Wavelength grid (µm), at the JWST PRISM sampling. Every spectrum covers all of it.
 LAM_MIN, LAM_MAX, LAM_STEP = 0.35, 5.10, 0.005
@@ -277,16 +280,19 @@ def draw_spectrum(rng: np.random.Generator, names: list[str], library):
     raise RuntimeError(f"No valid spectrum for {'+'.join(names)} in {MAX_REDRAWS} draws")
 
 
-def assign_splits(rng: np.random.Generator, n: int, splits: dict[str, float] = SPLITS) -> list[str]:
-    """``n`` split names, in the proportions of ``splits`` (rounded; any remainder goes to the first split),
-    in random order."""
+def assign_splits(rng: np.random.Generator, spectra: list[tuple[str, ...]], components: list[str],
+                  splits: dict[str, float] = SPLITS) -> list[str]:
+    """One split name per spectrum of a batch. ``spectra`` holds each one's components (COMPONENTS order), all of
+    the same mixture size. A random ``splits["test"]`` share of all combinations of that size is test; the other
+    spectra are dealt at random into train and val, in proportion."""
     if not np.isclose(sum(splits.values()), 1.0):
         raise ValueError(f"split fractions must sum to 1, got {splits}")
-    counts = {name: int(round(frac * n)) for name, frac in splits.items()}
-    first = next(iter(splits))
-    counts[first] += n - sum(counts.values())
-    labels = np.array([name for name, c in counts.items() for _ in range(c)])
-    return labels[rng.permutation(n)].tolist()
+    combos = list(combinations(components, len(spectra[0])))
+    held_out = {combos[i] for i in rng.permutation(len(combos))[:round(splits["test"] * len(combos))]}
+    labels = np.array(["test" if names in held_out else "train" for names in spectra])
+    seen = rng.permutation(np.nonzero(labels == "train")[0])
+    labels[seen[:round(len(seen) * splits["val"] / (splits["train"] + splits["val"]))]] = "val"
+    return labels.tolist()
 
 
 def generate(out_path: Path = OUT_PATH, n_per_batch: int = N_PER_BATCH, seed: int = SEED,
@@ -320,6 +326,7 @@ def generate(out_path: Path = OUT_PATH, n_per_batch: int = N_PER_BATCH, seed: in
         for k in N_COMPONENTS:
             print(f"Generating {n_per_batch} spectra with {k} components ...", flush=True)
             rows = {name: [] for name in schema.names}
+            spectra = []
             for _ in range(n_per_batch):
                 names = sorted(rng.choice(components, size=k, replace=False), key=index.get)
                 lams, values, proportions, grains, porosity, variants = draw_spectrum(rng, names, library)
@@ -329,12 +336,13 @@ def generate(out_path: Path = OUT_PATH, n_per_batch: int = N_PER_BATCH, seed: in
                 grain_vec[[index[c] for c in names]] = grains
 
                 rows["id"].append(f"{'+'.join(names)}:{total:07d}")
+                spectra.append(tuple(names))
                 rows["synthetic"].append(True)
                 rows["lams"].append(lams); rows["values"].append(values)
                 rows["target"].append(target); rows["grains"].append(grain_vec)
                 rows["porosity"].append(porosity); rows["oc_files"].append([v.file for v in variants])
                 total += 1
-            rows["split"] = assign_splits(split_rng, n_per_batch, splits)
+            rows["split"] = assign_splits(split_rng, spectra, components, splits)
             writer.write_table(pa.table(rows, schema=schema))
 
     print(f"Wrote {total} spectra, K={len(components)} -> {out_path}")

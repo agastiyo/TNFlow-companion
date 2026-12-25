@@ -5,8 +5,8 @@
         ...   # tensors [B, L] µm, [B, L] reflectance, [B, K] proportions, [B, K] µm (NaN = unknown)
 
 Splits. Each spectrum's split is stored in the parquet's ``split`` column, decided once by the
-generator (src/data_utils/training_data_generator.py, SPLITS). Nothing is re-split here, so training
-and testing always use the same split.
+generator (src/data_utils/training_data_generator.py, SPLITS): test holds combinations of components
+that train and val never contain. Nothing is re-split here, so training and testing always use the same split.
 
 Batches hold up to BATCH_SIZE spectra of one length (every generated spectrum has the same length).
 """

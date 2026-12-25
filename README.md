@@ -34,7 +34,7 @@ The generator applies the same rules to every file: only files with both n and k
 python -m src.data_utils.training_data_generator
 ```
 
-This writes `data/train/synthetic_spectra.parquet`: one row per spectrum, keyed by an id of its components (`H2O+CO2:0004711`). Each spectrum's split is decided here and stored in its `split` column, in the proportions set by `SPLITS` at the top of the generator (train / val / test = 80 / 10 / 10 by default, the same within every mixture size). Training and testing read these splits; nothing is re-split later.
+This writes `data/train/synthetic_spectra.parquet`: one row per spectrum, keyed by an id of its components (`H2O+CO2:0004711`). The splits are decided here (`SPLITS` at the top of the generator, train / val / test = 80 / 10 / 10) and stored in the `split` column. The test set holds unseen mixtures: 10% of the 9,907 possible combinations of 1–7 components are held out, and all their spectra go to test. The rest are split randomly into train and val. Training and testing read these splits; nothing is re-split later.
 
 Real spectra, used only at inference: `data/JWST_DiSCO-TNOs/` (JWST DiSCo-TNOs PRISM) and `data/other_objects/` (Pholus, Quaoar, Iapetus).
 
