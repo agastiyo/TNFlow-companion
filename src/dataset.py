@@ -8,9 +8,7 @@ Splits. Each spectrum's split is stored in the parquet's ``split`` column, decid
 generator (src/data_utils/training_data_generator.py, SPLITS). Nothing is re-split here, so training
 and testing always use the same split.
 
-Batches. Spectra come at several resolutions (466, 477, ... up to 9601 channels). Self-attention
-needs equal-length rows, so every batch holds spectra of one length, and long spectra get small
-batches (self-attention memory grows as B·L²).
+Batches hold up to BATCH_SIZE spectra of one length (every generated spectrum has the same length).
 """
 
 import json
@@ -22,7 +20,6 @@ import torch
 from src.config import SEED
 
 BATCH_SIZE = 724
-ATTN_BUDGET = 300_000_000     # rows per batch are capped at ATTN_BUDGET // L²
 
 # mult_add noise: R -> R·(1 + ε_mult) + ε_add. Per spectrum σ0 ~ N(0, SIGMA0_MAX) and
 # a ~ N(0, ADD_MAX); per channel ε_mult ~ N(0, 1)·σ0·sqrt(λ / LAM_REF) (grows to the red) and
@@ -90,8 +87,7 @@ class SpectraDataset:
             bucket = rows[lengths == length]
             if shuffle:
                 bucket = self.rng.permutation(bucket)
-            size = max(1, min(BATCH_SIZE, ATTN_BUDGET // int(length) ** 2))
-            batches += [bucket[i:i + size] for i in range(0, len(bucket), size)]
+            batches += [bucket[i:i + BATCH_SIZE] for i in range(0, len(bucket), BATCH_SIZE)]
         if shuffle:
             batches = [batches[i] for i in self.rng.permutation(len(batches))]
 

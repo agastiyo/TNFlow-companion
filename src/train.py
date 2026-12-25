@@ -4,10 +4,15 @@
 
 Every epoch trains on the train split (shuffled, freshly noised), scores the val split (noised,
 unshuffled), and steps the learning rate on the val loss. The loss is the composition NLL plus the
-grain NLL. The checkpoint, checkpoints/<size>_<dataset>_<timestamp>.pt, is rewritten every epoch
-with the weights from the best val epoch so far and the loss curves.
+grain NLL. Each epoch reports, for train and val, the average loss and the Top-N accuracy (see
+src/evaluation/metrics.py; on TOPN_SAMPLES composition draws per spectrum).
+
+Two files per run, both named tnflow_<dataset>_<timestamp>:
+    checkpoints/<name>.pt    rewritten every epoch: the best-val weights so far and the four curves
+    checkpoints/<name>.log   everything the run prints, verbatim (the in-place batch counter excepted)
 """
 
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
@@ -17,12 +22,12 @@ import torch
 
 from src.config import PROJECT_ROOT, SEED
 from src.dataset import SpectraDataset
+from src.evaluation.metrics import top_n_correct
 from src.model.tnflow import TNFlow
 
 # --- settings ------------------------------------------------------------------------------
-SIZE = "medium"                     # "small", "medium" or "large"
 START_CHECKPOINT = None             # a checkpoint to start from, or None for a fresh model
-DATASET = "data/spectra.parquet"
+DATASET = "data/train/synthetic_spectra.parquet"
 NOISE = "mult_add"
 EPOCHS = 1000
 LR = 1e-3
@@ -30,20 +35,90 @@ LR_FACTOR = 0.5                     # ReduceLROnPlateau on the val loss
 LR_PATIENCE = 10
 MIN_LR = 1e-6
 GRAD_CLIP = 5.0
+TOPN_SAMPLES = 100                  # composition draws per spectrum for the Top-N accuracy
 # -------------------------------------------------------------------------------------------
 
 CHECKPOINT_DIR = PROJECT_ROOT / "checkpoints"
+
+
+class Tee:
+    """A text stream that writes to the terminal and to a log file."""
+
+    def __init__(self, terminal, log):
+        self.terminal, self.log = terminal, log
+
+    def write(self, text):
+        self.terminal.write(text)
+        self.log.write(text)
+
+    def flush(self):
+        self.terminal.flush()
+        self.log.flush()
+
+
+def run_epoch(model, data, split, device, optimizer=None):
+    """One pass over a split -> (average loss, Top-N accuracy). Trains when given an optimizer."""
+    training = optimizer is not None
+    model.train(training)
+    n_split = len(data.splits[split])
+    total, correct, n = 0.0, 0, 0
+    with torch.set_grad_enabled(training):
+        for batch in data.get(split, noise=NOISE, shuffle=training):
+            lams, values, target, grains = (x.to(device) for x in batch)
+            context = model.encode(lams, values)
+            comp_nll, grain_nll = model.nll(context, target, grains)
+            loss = comp_nll + grain_nll
+            if training:
+                optimizer.zero_grad(set_to_none=True)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), GRAD_CLIP)
+                optimizer.step()
+            comp = model.composition.sample(context.detach(), TOPN_SAMPLES)
+            correct += int(top_n_correct(comp, target).sum())
+            total += loss.item() * len(values)
+            n += len(values)
+            if training:
+                progress(f"  {split} {n:,}/{n_split:,} | loss {total / n:8.3f}")
+    progress("")
+    return total / n, correct / n
+
+
+def progress(text):
+    """In-place counter on the terminal only (not the log); "" clears it."""
+    terminal = getattr(sys.stdout, "terminal", sys.stdout)
+    terminal.write("\r" + text.ljust(60) + "\r")
+    terminal.flush()
 
 
 def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.manual_seed(SEED)
 
+    CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
+    name = f"tnflow_{Path(DATASET).stem}_{datetime.now():%Y%m%d-%H%M%S}"
+    path, log_path = CHECKPOINT_DIR / f"{name}.pt", CHECKPOINT_DIR / f"{name}.log"
+
+    terminal = sys.stdout
+    with open(log_path, "w", buffering=1) as log:
+        sys.stdout = Tee(terminal, log)
+        try:
+            train(device, path)
+        finally:
+            sys.stdout = terminal
+    print(f"log -> {log_path}")
+
+
+def train(device, path):
+    print(f"TNFlow training | {datetime.now():%Y-%m-%d %H:%M:%S} | device {device}")
+    print(f"dataset {DATASET} | start {START_CHECKPOINT} | noise {NOISE} | "
+          f"epochs {EPOCHS} | lr {LR} (x{LR_FACTOR} after {LR_PATIENCE} flat epochs, min {MIN_LR}) | "
+          f"grad clip {GRAD_CLIP} | Top-N draws {TOPN_SAMPLES} | seed {SEED}")
+
     # dataset: its components (names and order) fix the model's K
     data = SpectraDataset(PROJECT_ROOT / DATASET)
 
     # model
-    model = TNFlow(data.components, SIZE).to(device)
+    model = TNFlow(data.components).to(device)
     if START_CHECKPOINT:
         state = torch.load(PROJECT_ROOT / START_CHECKPOINT, map_location=device)
         if state["components"] != data.components:
@@ -51,64 +126,35 @@ def main():
                              f"{DATASET} components {data.components}")
         model.load_state_dict(state["model_state_dict"])
     else:
-        # the grain flow works on standardized log10 grain: mean and std over the train split's
-        # present components with a known grain
+        # scale the grain flow to the train split's present components with a known grain
         rows = data.splits["train"]
         target, grains = data.target[rows], data.grains[rows]
-        log_grain = np.log10(grains[(target > 0) & np.isfinite(grains)])
-        model.grain.log_mean.fill_(float(log_grain.mean()))
-        model.grain.log_std.fill_(float(log_grain.std()))
+        model.grain.set_scale(grains[(target > 0) & np.isfinite(grains)])
 
     optimizer = torch.optim.Adam(model.parameters(), lr=LR)
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
         optimizer, factor=LR_FACTOR, patience=LR_PATIENCE, min_lr=MIN_LR)
-    CHECKPOINT_DIR.mkdir(exist_ok=True)
-    path = CHECKPOINT_DIR / f"{SIZE}_{Path(DATASET).stem}_{datetime.now():%Y%m%d-%H%M%S}.pt"
+    print(f"checkpoint -> {path}")
 
-    n_train = len(data.splits["train"])
-    train_losses, val_losses = [], []
+    curves = {"train_loss": [], "val_loss": [], "train_topn": [], "val_topn": []}
     best_loss, best_epoch, best_state = float("inf"), None, None
     for epoch in range(1, EPOCHS + 1):
         t0 = time.time()
-
-        model.train()
-        total, n = 0.0, 0
-        for batch in data.get("train", noise=NOISE, shuffle=True):
-            lams, values, target, grains = (x.to(device) for x in batch)
-            comp_nll, grain_nll = model.nll(model.encode(lams, values), target, grains)
-            loss = comp_nll + grain_nll
-            optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), GRAD_CLIP)
-            optimizer.step()
-            total += loss.item() * len(values)
-            n += len(values)
-            print(f"Epoch {epoch}/{EPOCHS} | train {n:,}/{n_train:,} | loss {total / n:8.3f}", end="\r")
-        train_loss = total / n
-
-        model.eval()
-        total, n = 0.0, 0
-        with torch.no_grad():
-            for batch in data.get("val", noise=NOISE, shuffle=False):
-                lams, values, target, grains = (x.to(device) for x in batch)
-                comp_nll, grain_nll = model.nll(model.encode(lams, values), target, grains)
-                total += (comp_nll + grain_nll).item() * len(values)
-                n += len(values)
-        val_loss = total / n
-
+        train_loss, train_topn = run_epoch(model, data, "train", device, optimizer)
+        val_loss, val_topn = run_epoch(model, data, "val", device)
         scheduler.step(val_loss)
-        train_losses.append(train_loss)
-        val_losses.append(val_loss)
-        print(f"Epoch {epoch}/{EPOCHS} | train loss {train_loss:8.3f} | val loss {val_loss:8.3f} | "
-              f"lr {optimizer.param_groups[0]['lr']:.1e} | {time.time() - t0:.0f}s" + " " * 10)
+        for key, value in zip(curves, (train_loss, val_loss, train_topn, val_topn)):
+            curves[key].append(value)
+        print(f"Epoch {epoch}/{EPOCHS} | train loss {train_loss:8.3f} Top-N {train_topn:6.1%} | "
+              f"val loss {val_loss:8.3f} Top-N {val_topn:6.1%} | "
+              f"lr {optimizer.param_groups[0]['lr']:.1e} | {time.time() - t0:.0f}s")
 
         if val_loss < best_loss:
             best_loss, best_epoch = val_loss, epoch
             best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
             print(f"  new best val loss {best_loss:.3f}")
-        torch.save({"model_state_dict": best_state, "size": SIZE, "components": data.components,
-                    "dataset": DATASET,
-                    "epoch": best_epoch, "train_loss": train_losses, "val_loss": val_losses}, path)
+        torch.save({"model_state_dict": best_state, "components": data.components,
+                    "dataset": DATASET, "epoch": best_epoch, **curves}, path)
 
     print(f"Done. Best val loss {best_loss:.3f} at epoch {best_epoch} -> {path}")
 

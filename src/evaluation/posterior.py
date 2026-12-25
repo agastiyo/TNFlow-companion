@@ -1,4 +1,4 @@
-"""Summaries of posterior draws. Everything takes the two matrices from SimplexPosterior.sample().
+"""Summaries of posterior draws. Everything takes the two matrices from TNFlow.sample().
 
 comp  [N, K] simplex rows (each sums to 1)
 grain [N, K] µm, NaN wherever that draw does not contain the component
@@ -13,7 +13,7 @@ import numpy as np
 import torch
 
 from src.config import SEED
-from src.model.grain import GRAIN_EPS, PRESENT_THRESH
+from src.model.grain_flow import GRAIN_EPS, PRESENT_THRESH
 
 MIN_GRAIN_DRAWS = 1      # draws needed to report a grain; the frequency is reported alongside
 
@@ -22,7 +22,7 @@ def detection_score(comp_draws, dim=0):
     """comp_draws [S, ..., K] -> [..., K] score ranking components for Top-N / Top-5.
 
     Primary key is the **detection frequency**: the fraction of posterior draws in which the
-    component clears ``PRESENT_THRESH`` -- i.e. is present enough that ``GrainFlow.sample_grid``
+    component clears ``PRESENT_THRESH`` -- i.e. is present enough that ``GrainFlow.sample``
     gives it a grain draw instead of NaN. Top-N asks *which components are present*, so the
     marginal detection probability is the right quantity; posterior mean abundance conflates "how
     often" with "how much" and ranks a trace species detected in every draw below one proposed

@@ -1,124 +1,59 @@
-"""Figures for inference.py and apply_jwst.py: posterior marginals, attention, JWST exemplars.
+"""The figure for pipeline/inference.py: one spectrum and its posterior on one page."""
 
-Figures written to disk switch to the non-interactive Agg backend; the interactive ones (used by
-``pipeline/inference.py``) return the figure and leave the backend alone.
-"""
+from math import log10
 
-import numpy as np
+import matplotlib.pyplot as plt
 
 from src.evaluation.posterior import grain_draws, order_by_detection
 
-LINE_COLOR, ATTN_COLOR = "#4C72B0", "#C44E52"
+BLUE, ORANGE, AQUA, INK = "#257de0", "#f47230", "#00b894", "#191919"
 
 
-def _pyplot(agg=False):
-    import matplotlib
-    if agg:
-        matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    return plt
+def summary(name, sample, windows, weights, comp, grain, components, n=4):
+    """Spectrum, attention, and composition / grain histograms of the top n components. Returns: fig.
 
+    windows [T, 2] µm and weights [T] come from ``TNFlow.attention``; comp and grain [N, K] from
+    ``TNFlow.sample``. A dashed line marks the truth when the sample has one.
+    """
+    fig = plt.figure(figsize=(3.2 * n, 11), layout="constrained")
+    grid = fig.add_gridspec(4, n)
 
-def _save(fig, path, plt):
-    fig.tight_layout()
-    fig.savefig(path, dpi=200, bbox_inches="tight")
-    plt.close(fig)
-    print(f"  figure -> {path}")
+    ax = fig.add_subplot(grid[0, :])
+    ax.plot(sample.lams, sample.values, lw=1.2, color=BLUE)
+    ax.set(title=name, ylabel="reflectance", xlabel="wavelength (µm)")
 
+    # one line per token width: tokens come out narrow to wide
+    attn = fig.add_subplot(grid[1, :], sharex=ax)
+    widths = (windows[:, 1] - windows[:, 0] + 0.005).round(3)
+    for width, color, style in zip(sorted(set(widths)), (BLUE, ORANGE, AQUA), ("-", "--", "o-")):
+        m = widths == width
+        attn.plot(windows[m].mean(axis=1), weights[m], style, lw=1.2, ms=4, color=color,
+                  label=f"{width:.2f} µm tokens")
+    attn.set_title("Attention: share of the context vector from each token", loc="left")
+    attn.set(ylabel="weight",
+             xlabel="wavelength at the token's centre (µm)", ylim=(0, None))
+    attn.legend(frameon=False, ncols=3, loc="lower right", bbox_to_anchor=(1, 1))
 
-def _axes(axes):
-    """matplotlib returns a bare Axes for n=1; always give back something iterable."""
-    return axes if hasattr(axes, "__len__") else [axes]
-
-
-# --------------------------------------------------------------------------- one posterior
-
-def hist_marginals(comp, names, true=None, n=3):
-    """comp [N, K], names [K] -> composition histograms for the top n components. Returns: fig."""
-    plt = _pyplot()
-    fig, axes = plt.subplots(1, n, figsize=(4 * n, 3.5))
-    for ax, c in zip(_axes(axes), order_by_detection(comp, n).tolist()):
-        ax.hist(comp[:, c].cpu().numpy(), bins=50, range=(0.0, 1.0), density=True, alpha=0.6)
-        if true is not None:
-            ax.axvline(true[c], color="r", lw=2, label=f"true = {true[c]:.3f}")
-            ax.legend()
-        ax.set_title(f"{names[c]} marginal")
-        ax.set_xlabel("proportion"); ax.set_ylabel("density")
-    fig.tight_layout()
-    return fig
-
-
-def hist_grains(comp, grain, names, n=3):
-    """comp/grain [N, K], names [K] -> grain histograms for the top n components. Returns: fig."""
-    plt = _pyplot()
-    fig, axes = plt.subplots(1, n, figsize=(4 * n, 3.5))
-    for ax, c in zip(_axes(axes), order_by_detection(comp, n).tolist()):
+    for i, c in enumerate(order_by_detection(comp, n).tolist()):
+        top, bottom = fig.add_subplot(grid[2, i]), fig.add_subplot(grid[3, i])
+        top.hist(comp[:, c].cpu().numpy(), bins=50, range=(0, 1), color=BLUE)
+        top.set(title=components[c], xlabel="proportion", xlim=(0, 1))
         g = grain_draws(grain, c)
         if g.numel():
-            ax.hist(g.cpu().numpy(), bins=40)
-            ax.set_xscale("log")
-        ax.set_title(f"{names[c]} grain")
-        ax.set_xlabel("grain size (µm)")
-    fig.tight_layout()
+            bottom.hist(g.log10().cpu().numpy(), bins=50, color=BLUE)
+            ticks = [1, 5, 10, 20, 50, 100, 200]
+            low, high = bottom.get_xlim()
+            ticks = [t for t in ticks if low <= log10(t) <= high]
+            bottom.set_xticks([log10(t) for t in ticks], [str(t) for t in ticks])
+        bottom.set(xlabel="grain size (µm)")
+        if sample.target is not None and sample.target[c] > 0:
+            top.axvline(sample.target[c], color=INK, ls="--", lw=1.2, label="truth")
+            bottom.axvline(log10(sample.grains[c]), color=INK, ls="--", lw=1.2)
+            top.legend(frameon=False)
+        if i == 0:
+            top.set_ylabel("draws")
+            bottom.set_ylabel("draws")
+
+    for a in fig.axes:
+        a.spines[["top", "right"]].set_visible(False)
     return fig
-
-
-# --------------------------------------------------------------------------- spectra
-
-def spectrum(sample, name):
-    """Plot a spectrum. Returns: fig."""
-    plt = _pyplot()
-    fig, ax = plt.subplots()
-    ax.plot(sample.lams, sample.values, lw=1)
-    ax.set_title(name)
-    ax.set_xlabel("wavelength (µm)")
-    ax.set_ylabel("arbitrary reflectance")
-    return fig
-
-
-def attention(sample, lam, weights, name):
-    """The spectrum with its per-wavelength query-pooling attention weight below it. Returns: fig."""
-    plt = _pyplot()
-    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(8, 6), sharex=True)
-    ax1.plot(sample.lams, sample.values, lw=1, color=LINE_COLOR)
-    ax1.set_ylabel("reflectance")
-    ax1.set_title(f"{name}")
-
-    ax2.plot(lam, weights, lw=1, color=ATTN_COLOR)
-    ax2.fill_between(lam, weights, alpha=0.3, color=ATTN_COLOR)
-    ax2.set_xlabel("wavelength (µm)")
-    ax2.set_ylabel("attention weight")
-    ax2.set_title("Query-pooling attention (share of the context vector from each wavelength)")
-    fig.tight_layout()
-    return fig
-
-
-JWST_BANDS = [(1.5, "H$_2$O"), (2.0, "H$_2$O"), (2.27, "CH$_3$OH"),
-              (3.0, "H$_2$O"), (4.27, "CO$_2$"), (4.67, "CO")]
-
-
-def normalize_at(values, lams, lam0, half_window):
-    """Reflectance / its mean within ±half_window µm of lam0 (unchanged if the window is empty)."""
-    w = np.abs(lams - lam0) < half_window
-    return values / values[w].mean() if w.any() else values
-
-
-def jwst_exemplars(entries, path, norm_lam=0.9, norm_win=0.05):
-    """Three-panel figure: one exemplar spectrum per DiSCo group, normalized at ``norm_lam``.
-
-    Args: entries: list of (designation, group, SpectrumSample).
-    """
-    plt = _pyplot(agg=True)
-    fig, axes = plt.subplots(1, 3, figsize=(10.5, 3.1), sharex=True)
-    for ax, (desig, group, sample) in zip(axes, entries):
-        lam, R = sample.lams, normalize_at(sample.values, sample.lams, norm_lam, norm_win)
-        ax.plot(lam, R, color=LINE_COLOR, lw=0.8)
-        for x, lbl in JWST_BANDS:
-            ax.axvline(x, color="0.75", ls=":", lw=0.7, zorder=0)
-            ax.text(x, ax.get_ylim()[1], lbl, fontsize=5.5, rotation=90,
-                    va="top", ha="right", color="0.45")
-        ax.set_title(f"{group} — {desig}", fontsize=9)
-        ax.set_xlabel("Wavelength (µm)", fontsize=8)
-        ax.tick_params(labelsize=7)
-    axes[0].set_ylabel(f"Reflectance (norm. at {norm_lam} µm)", fontsize=8)
-    _save(fig, path, plt)

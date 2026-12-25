@@ -1,143 +1,94 @@
-"""TNFlow: spectrum -> context vector -> joint posterior over composition and grain size.
+"""TNFlow: spectrum -> posterior over composition and grain size.
 
-Model      spectrum x = (λ, R) [L] -> tokens [L, d_token] -> context h(x) [d_model]
-           q(c, g | x) = q(c | h) · ∏_{k : c_k > 0} q(g_k | h, c, k)
-           c on the simplex Δ^{K-1} (composition CNF), g_k in µm (one shared grain flow).
-Training   minimize E_{p(c, g, x)}[−log q(c, g | x)] over the synthetic corpus; the grain factor is
-           teacher-forced (conditioned on the true c), see ``nll``.
-Sampling   one draw = composition [K] + grain [K] µm (NaN where that draw lacks the component).
+    (λ, R) [L] --tokenizer--> tokens [294, d_model] --encoder--> context h [d_model]
+    q(c, g | h) = q(c | h) · ∏_{k present} q(g_k | h, c, k)      composition flow · grain flow
 
-    model = load("tnflow_checkpoint.pt")
-    post = model.posterior(spec, lams)   # encode once
-    comp, grain = post.sample(2000)      # (2000, K), (2000, K) tensors; resample freely
+    model = load("checkpoints/<name>.pt")
+    comp, grain = model.sample(lam, R, 2000)     # [2000, K] proportions, [2000, K] µm (NaN = absent)
 
-K = len(model.components): the component names, in target order, are fixed by the training
-parquet and saved in the checkpoint with the size, so ``load`` needs only the path.
-Everything stays on the model's device. Summaries of the draws live in src/evaluation/posterior.py.
+K = len(model.components). The component names and their order come from the training parquet and are
+saved in the checkpoint, so ``load`` needs only the path. Summaries of the draws live in
+src/evaluation/posterior.py.
 """
 
-import numpy as np
 import torch
 import torch.nn as nn
 
 from src.config import SEED
-from src.model.cnf import CNF, free_to_full_simplex
-from src.model.grain import GrainFlow
-from src.model.tokenizer import NormTokenizer
-from src.model.transformer import Transformer
+from src.model.composition_flow import CompositionFlow
+from src.model.encoder import Encoder
+from src.model.grain_flow import GrainFlow
+from src.model.tokenizer import ConvTokenizer
 
-# The transformer and the composition flow grow together; the grain flow is the same at every size.
-# "medium" is the paper model.
-SIZES = {
-    "small":  dict(d_model=64,  n_head=4,  n_layers=2, transforms=2, bins=8,  hidden=(64, 64)),
-    "medium": dict(d_model=128, n_head=8,  n_layers=4, transforms=4, bins=16, hidden=(128, 128)),
-    "large":  dict(d_model=256, n_head=16, n_layers=8, transforms=8, bins=32, hidden=(256, 256)),
-}
-GRAIN_FLOW = dict(transforms=2, bins=8, hidden=(64, 64))
-
+D_MODEL = 128           # token and context width
+N_HEAD = 8
+N_LAYERS = 4
 DROPOUT = 0.1
-COMP_SCALE = 2.5        # pre-shrink keeping stick-breaking preimages inside the NSF spline bound
+COMP_FLOW = dict(transforms=4, bins=16, hidden_features=(128, 128))
+COMP_SCALE = 2.5        # keeps typical compositions inside the range the splines cover
+GRAIN_FLOW = dict(transforms=2, bins=8, hidden_features=(64, 64))
 GRAIN_EMBED_DIM = 16
 
 
 class TNFlow(nn.Module):
-    """Tokenizer -> transformer -> {composition CNF, grain flow}.
+    """Tokenizer -> encoder -> composition flow and grain flow."""
 
-    Submodule names (tokenizer, transformer, cnf, grain) are the checkpoint's state_dict keys.
-    """
-
-    def __init__(self, components, size: str = "medium"):
+    def __init__(self, components):
         super().__init__()
         self.components = list(components)
-        self.size = size
-        self.k = len(self.components)
-        s = SIZES[size]
-        self.tokenizer = NormTokenizer()
-        self.transformer = Transformer(self.tokenizer.d_token, s["d_model"], s["n_head"],
-                                       s["n_layers"], DROPOUT)
-        self.cnf = CNF(features=self.k - 1, context=s["d_model"], scale=COMP_SCALE,
-                       transforms=s["transforms"], bins=s["bins"], hidden_features=s["hidden"])
-        self.grain = GrainFlow(self.k, context=s["d_model"], embed_dim=GRAIN_EMBED_DIM,
-                               transforms=GRAIN_FLOW["transforms"], bins=GRAIN_FLOW["bins"],
-                               hidden_features=GRAIN_FLOW["hidden"])
+        k = len(self.components)
+        self.tokenizer = ConvTokenizer(D_MODEL)
+        self.encoder = Encoder(D_MODEL, N_HEAD, N_LAYERS, DROPOUT)
+        self.composition = CompositionFlow(k, D_MODEL, COMP_SCALE, **COMP_FLOW)
+        self.grain = GrainFlow(k, D_MODEL, GRAIN_EMBED_DIM, **GRAIN_FLOW)
+
+    # --- training: batches of tensors ---
 
     def encode(self, lam, R):
-        """lam, R: Tensor [B, L] -> context h(x) Tensor [B, d_model]."""
-        return self.transformer(self.tokenizer(lam, R))
+        """lam (µm), R: Tensor [B, L] -> context [B, d_model]."""
+        context, _ = self.encoder(self.tokenizer(lam, R))
+        return context
 
-    def nll(self, context, target, grains):
-        """Negative log-likelihood terms for one batch (the training objective).
+    def nll(self, context, comp, grains):
+        """The two loss terms, (composition, grain), for true comp [B, K] and grains [B, K] µm.
 
-        Args:    context: Tensor [B, d_model] from ``encode``; target: Tensor [B, K] true
-                 composition; grains: Tensor [B, K] true grain sizes µm (NaN where unknown).
-        Returns: (comp_nll, grain_nll) scalar Tensors. comp_nll = −log q(c | h) averaged over the
-                 B spectra. grain_nll = −log q(g_k | h, c, k) averaged over the present
-                 (spectrum, component) pairs with a known grain, conditioned on the TRUE c
-                 (teacher forcing); 0 when there are none.
+        Composition: mean of −log q(c | h) over the spectra. Grain: mean of −log q(g_k | h, c, k) over
+        the present components with a known grain, given the TRUE composition; 0 if there are none.
         """
-        if target.shape[-1] != self.k:
-            raise ValueError(f"target has {target.shape[-1]} components but the model has K={self.k}")
-        comp_nll = -self.cnf.log_prob(context, target[:, :-1]).mean()
-        mask = (target > 0) & torch.isfinite(grains)
-        g_sum, g_n = self.grain.log_prob(context, target, grains, mask)
-        return comp_nll, -g_sum / max(g_n, 1)
+        comp_lp = self.composition.log_prob(context, comp)
+        grain_lp = self.grain.log_prob(context, comp, grains)
+        return -comp_lp.mean(), -grain_lp.sum() / max(len(grain_lp), 1)
 
-    def _as_batch(self, spec, lams):
-        """spec, lams: ndarray [L] or [B, L] -> (R, lam) Tensor [B, L] on the model device."""
+    # --- use: one spectrum, arrays or tensors of shape [L] ---
+
+    def _batch_of_one(self, lam, R):
         device = next(self.parameters()).device
-        R = torch.as_tensor(np.asarray(spec), dtype=torch.float32)
-        lam = torch.as_tensor(np.asarray(lams), dtype=torch.float32)
-        if R.ndim == 1:
-            R, lam = R.unsqueeze(0), lam.unsqueeze(0)
-        return R.to(device), lam.to(device)
+        return [torch.as_tensor(x, dtype=torch.float32, device=device).unsqueeze(0) for x in (lam, R)]
 
-    def posterior(self, spec, lams, seed=SEED):
-        """spec, lams: ndarray|Tensor [L] -> SimplexPosterior (runs the encoder once).
+    @torch.no_grad()
+    def sample(self, lam, R, n=2000, seed=SEED):
+        """n posterior draws -> (composition [n, K], grain [n, K] µm, NaN where the draw lacks it).
 
-        ``seed`` reseeds torch's GLOBAL generator (``torch.manual_seed``) before encoding, so the
-        draws that follow are reproducible; pass ``seed=None`` to leave the generator alone.
+        ``seed`` reseeds torch's GLOBAL generator so the draws are reproducible; None leaves it alone.
         """
         self.eval()
         if seed is not None:
             torch.manual_seed(seed)
-        R, lam = self._as_batch(spec, lams)
-        with torch.no_grad():
-            context = self.encode(lam, R)
-        return SimplexPosterior(self, context)
+        context = self.encode(*self._batch_of_one(lam, R))
+        comp = self.composition.sample(context, n).squeeze(1)
+        return comp, self.grain.sample(context, comp)
 
-    def attention(self, spec, lams):
-        """spec, lams: ndarray [L] -> (lam [L], query-pooling weights [L] summing to 1)."""
+    @torch.no_grad()
+    def attention(self, lam, R):
+        """-> (each token's wavelength window [T, 2] µm, its pooling weight [T]); weights sum to 1."""
         self.eval()
-        R, lam = self._as_batch(spec, lams)
-        with torch.no_grad():
-            _, weights = self.transformer(self.tokenizer(lam, R), return_weights=True)
-        return lam.squeeze(0).cpu().numpy(), weights.squeeze(0).cpu().numpy()
-
-
-class SimplexPosterior:
-    """The posterior q(c, g | x) for one spectrum. Sample it as often as you like."""
-
-    def __init__(self, model, context):
-        self.model = model
-        self.context = context      # [1, d_model]
-
-    def __repr__(self):
-        return f"SimplexPosterior(d_model={self.context.shape[-1]}, device={self.context.device})"
-
-    def sample(self, n_samples: int = 2000):
-        """n_samples -> (composition [n, K] summing to 1, grain [n, K] µm, NaN where absent).
-
-        Ancestral: c ~ q(c | h), then g_k ~ q(g_k | h, c, k) for every component the draw contains.
-        """
-        with torch.no_grad():
-            free = self.model.cnf.dist(self.context).sample((n_samples,)).squeeze(1)
-            comp = free_to_full_simplex(free)
-            return comp, self.model.grain.sample_grid(self.context, comp)
+        _, weights = self.encoder(self.tokenizer(*self._batch_of_one(lam, R)))
+        return self.tokenizer.windows.cpu().numpy(), weights.squeeze(0).cpu().numpy()
 
 
 def load(path, device="cpu"):
-    """TNFlow with the components, size and weights from a checkpoint file, in eval mode."""
+    """TNFlow with the components and weights from a checkpoint file, in eval mode."""
     ckpt = torch.load(path, map_location=device)
-    model = TNFlow(ckpt["components"], ckpt["size"]).to(device)
+    model = TNFlow(ckpt["components"]).to(device)
     model.load_state_dict(ckpt["model_state_dict"])
     return model.eval()

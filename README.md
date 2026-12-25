@@ -40,7 +40,9 @@ Real spectra, used only at inference: `data/JWST_DiSCO-TNOs/` (JWST DiSCo-TNOs P
 
 ## Model
 
-`src/model/`: `TNFlow(components, size)`, with `size` = `"small"`, `"medium"` or `"large"`. A tokenizer turns (λ, R) into per-channel tokens, a transformer pools them into a context vector, and two flows give the composition (on the simplex) and each present component's grain size. `load(path)` rebuilds a model from a checkpoint, which stores its components and size.
+`src/model/`: `TNFlow(components)`. The spectrum is interpolated onto 880 channels (0.700–5.095 µm) and divided by its value at 0.9 µm. Three learned convolutions (8, 32 and 80 channels wide, stride half the width) turn it into 294 tokens, a transformer pools them into a context vector, and two flows give the composition (on the simplex) and each present component's grain size. `load(path)` rebuilds a model from a checkpoint, which stores its components.
+
+A spectrum has to cover 0.700–5.095 µm; Pholus and Quaoar (up to 2.4 µm) are refused.
 
 ## Training
 
@@ -48,12 +50,12 @@ Real spectra, used only at inference: `data/JWST_DiSCO-TNOs/` (JWST DiSCo-TNOs P
 python -m src.train
 ```
 
-Each epoch trains on the train split (shuffled, freshly noised), scores the val split, and steps the learning rate on the val loss. It reports the average loss and the Top-N accuracy for train and val. A run writes two files, named `<size>_<dataset>_<timestamp>`, to `checkpoints/`:
+Each epoch trains on the train split (shuffled, freshly noised), scores the val split, and steps the learning rate on the val loss. It reports the average loss and the Top-N accuracy for train and val. A run writes two files, named `tnflow_<dataset>_<timestamp>`, to `checkpoints/`:
 
 - `.pt`: the best-val weights so far and the four curves, rewritten every epoch
 - `.log`: everything the run prints, verbatim
 
-Training runs on a GPU (DAW or Colab: `colab/train_colab.ipynb`), not on a laptop.
+Training needs a GPU; it isn't meant for a laptop.
 
 **Top-N accuracy**: the share of spectra whose N highest-ranked components are exactly the N components present. Components are ranked by how often a posterior draw contains them (above 1%).
 
@@ -74,10 +76,12 @@ It writes `results/<checkpoint>_<timestamp>/`: `metrics.json`, `queries.parquet`
 ## Use
 
 ```
-OMP_NUM_THREADS=1 python -m src.pipeline.inference
+python -m src.pipeline.inference                 # choose from a menu
+python -m src.pipeline.inference 1995TL8         # a JWST or other object, by name or part of it
+python -m src.pipeline.inference mixture         # a generated spectrum of the script's MIXTURE block
 ```
 
-An interactive notebook (VS Code cells): pick a JWST spectrum, another object or a generated Shkuratov mixture (the `MIXTURE` block), then see the spectrum, its attention weights, the posterior modes, the marginals and the grain sizes. Keep `OMP_NUM_THREADS=1` on macOS: PyTorch and scikit-learn load two OpenMP runtimes, which can deadlock the mode fit.
+Runs on a laptop CPU. It prints the posterior modes, proportions and grain sizes, and saves one figure (spectrum, attention, posteriors of the top components) to `results/inference/<name>.png`. Set `CHECKPOINT` at the top of the script to the model to use.
 
 ## Source files
 
@@ -88,11 +92,11 @@ An interactive notebook (VS Code cells): pick a JWST spectrum, another object or
 | `src/data_utils/processing/` | Readers for the JWST and other-object spectra |
 | `src/data_utils/spectrum_sample.py` | `SpectrumSample`: one spectrum and, if known, its composition |
 | `src/dataset.py` | `SpectraDataset`: the parquet's splits, in batches (with optional noise) |
-| `src/model/` | `tnflow.py` (the model, its sizes, the loss, sampling, `load`), `tokenizer.py`, `transformer.py`, `cnf.py` (composition flow), `grain.py` (grain flow) |
+| `src/model/` | `tnflow.py` (the model, the loss, sampling, `load`), `tokenizer.py`, `encoder.py` (transformer and pooling), `composition_flow.py`, `grain_flow.py` |
 | `src/train.py` | Training |
 | `src/test.py` | Test-split scoring |
 | `src/evaluation/` | `metrics.py` (Top-N, PIT, sharpness), `posterior.py` (posterior summaries, mode search), `report.py` and `plots.py` (inference output) |
-| `src/pipeline/inference.py` | Interactive single-spectrum inference |
+| `src/pipeline/inference.py` | Single-spectrum inference |
 | `src/config.py` | Project paths and the seed |
 
 ## License

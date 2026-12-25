@@ -1,4 +1,4 @@
-"""Text output: posterior summaries for one spectrum (used by inference.py and apply_jwst.py)."""
+"""Text output: posterior summaries for one spectrum (used by pipeline/inference.py)."""
 
 import numpy as np
 import torch
@@ -69,26 +69,15 @@ def print_modes(comp, grain, names, true_comp=None, true_grains=None, max_modes=
         print(f"  (true: {', '.join(parts)})")
 
 
-def describe_attention(lam, weights, n=10):
-    """Human-readable listing of the top-n highest-attention wavelengths.
+def describe_attention(windows, weights, n=10):
+    """Human-readable listing of the top-n highest-attention tokens.
 
-    Args:    lam, weights: ndarray [L] (from ``TNFlow.attention``); n: how many to list.
+    Args:    windows [T, 2] µm, weights [T] (from ``TNFlow.attention``); n: how many to list.
     Returns: str.
     """
     order = np.argsort(weights)[::-1][:n]
-    lines = [f"Top {n} wavelengths by query-pooling attention weight (of {len(lam)} total):"]
+    lines = [f"Top {n} tokens by query-pooling attention weight (of {len(weights)} total):"]
     for i in order:
-        lines.append(f"  {lam[i]:7.4f} µm   weight {weights[i]:.4f}")
+        lines.append(f"  {windows[i, 0]:.3f}-{windows[i, 1]:.3f} µm   weight {weights[i]:.4f}")
     return "\n".join(lines)
 
-
-def print_mode_report(r):
-    """Print one ``apply_jwst.analyze`` result: every mode, then detection frequencies."""
-    print(f"  {r['n_modes']} mode(s) found")
-    for j, m in enumerate(r["modes"], 1):
-        parts = ", ".join(f"{c['name']} {c['proportion']:.3f}" for c in m["components"])
-        print(f"    mode {j} (w={m['weight']:.3f}): {parts}")
-    top = sorted(r["detection_frequency"].items(), key=lambda kv: -kv[1])[:8]
-    print("  detection frequency (top 8): " + ", ".join(f"{n} {f:.2f}" for n, f in top))
-    never = [n for n, f in r["detection_frequency"].items() if f == 0.0]
-    print(f"  never detected in any draw ({len(never)}): {', '.join(never)}")
