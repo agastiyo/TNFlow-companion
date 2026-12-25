@@ -2,22 +2,31 @@
 
     python -m src.test
 
-Every test spectrum (clean, unshuffled) gets N_SAMPLES posterior draws. Reported:
+Every test spectrum (clean) gets N_SAMPLES posterior draws, and a Gaussian mixture splits the draws into
+modes, each a complete solution (composition and grain sizes). Reported for the 1st, 2nd and 3rd mode by
+weight, and for the best mode (the one closest to the true composition):
 
-    Top-N accuracy   share of spectra whose N highest-ranked components are exactly the N present
-    PIT histograms   calibration: where the truth falls in each present component's marginal, for the
-                     composition and for log10 grain; flat when calibrated, U-shaped when overconfident
-    sharpness        mean distance between two composition draws (lower = tighter posterior)
+    Top-N accuracy   are the mode's N largest components exactly the N present?
+    TV distance      how far the mode's composition is from the truth (0 = identical, 1 = disjoint)
+    grain dex        mean |Δlog10 grain size| over the true components the mode contains
 
-Writes results/<checkpoint>_<timestamp>/: metrics.json, queries.parquet (one row per spectrum),
-pits.parquet (one row per scored component) and pit_histograms.png.
+A spectrum counts towards the 2nd or 3rd mode only if it has one. Also reported, for all draws:
+
+    PIT histograms   where the truth falls in each present component's marginal, for the composition and
+                     for log10 grain; flat when calibrated, U-shaped when overconfident
+
+Writes results/<checkpoint>_<timestamp>/: metrics.json, modes.parquet (one row per mode), pits.parquet
+(one row per scored component) and pit_histograms.png.
 """
 
-import json
-from datetime import datetime
-from pathlib import Path
+import os
+os.environ.setdefault("OMP_NUM_THREADS", "1")   # torch and scikit-learn can deadlock on macOS otherwise
 
-import matplotlib
+import json  # noqa: E402
+from datetime import datetime  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+import matplotlib  # noqa: E402
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
@@ -26,8 +35,8 @@ import torch  # noqa: E402
 
 from src.config import PROJECT_ROOT, SEED  # noqa: E402
 from src.dataset import SpectraDataset  # noqa: E402
-from src.evaluation.metrics import pit, sharpness, top_n_correct  # noqa: E402
-from src.evaluation.posterior import grain_draws  # noqa: E402
+from src.evaluation.metrics import grain_dex, pit, top_n_correct, tv_distance  # noqa: E402
+from src.evaluation.posterior import grain_draws, modes  # noqa: E402
 from src.model.tnflow import load  # noqa: E402
 
 # --- settings ------------------------------------------------------------------------------
@@ -40,18 +49,18 @@ PIT_BINS = 10
 RESULTS_DIR = PROJECT_ROOT / "results"
 
 
-def score(model, lams, values, target, true_grains):
-    """One labelled spectrum -> (query record, list of PIT rows). Inputs are CPU tensors."""
-    device = next(model.parameters()).device
-    target, true_grains = target.to(device), true_grains.to(device)
-    comp, grain = model.sample(lams, values, N_SAMPLES, seed=SEED)
+def score_modes(comp, grain, target, true_grains):
+    """Draws comp, grain [S, K] and truth [K] -> one record per mode, heaviest first."""
+    return [dict(mode=rank, weight=m["weight"], n_present=int((target > 0).sum()),
+                 top_n=bool(top_n_correct(m["composition"][None, None], target[None])),
+                 tv=tv_distance(m["composition"], target),
+                 grain_dex=grain_dex(m["grain_um"], true_grains))
+            for rank, m in enumerate(modes(comp, grain), 1)]
 
-    record = dict(n_present=int((target > 0).sum()),
-                  top_n=bool(top_n_correct(comp.unsqueeze(1), target.unsqueeze(0))[0]),
-                  sharpness=sharpness(comp))
 
-    # PIT of the truth under each present component's marginal, and under its log-grain marginal
-    # where the truth is known and some draws contain the component
+def score_pits(comp, grain, target, true_grains):
+    """Draws comp, grain [S, K] and truth [K] -> one PIT record per present component: its composition,
+    and its log10 grain where the truth is known and some draws contain the component."""
     present = target > 0
     pits = [dict(kind="comp", component=c, truth=float(target[c]), pit=pit(comp[:, c], target[c]))
             for c in present.nonzero().flatten().tolist()]
@@ -61,7 +70,17 @@ def score(model, lams, values, target, true_grains):
         if g.numel():
             pits.append(dict(kind="grain", component=c, truth=float(true_grains[c]),
                              pit=pit(torch.log10(g), torch.log10(true_grains[c]))))
-    return record, pits
+    return pits
+
+
+def mode_table(m):
+    """modes.parquet rows -> {"mode 1", "mode 2", "mode 3", "best mode": summary over their spectra}."""
+    groups = {f"mode {r}": m[m["mode"] == r] for r in (1, 2, 3)}
+    groups["best mode"] = m.loc[m.groupby("query")["tv"].idxmin()]
+    return {name: dict(n_spectra=len(g), weight=g["weight"].mean(), top_n=g["top_n"].mean(),
+                       tv=g["tv"].mean(), tv_std=g["tv"].std(),
+                       grain_dex=g["grain_dex"].mean(), grain_dex_std=g["grain_dex"].std())
+            for name, g in groups.items() if len(g)}
 
 
 def text_hist(u, width=40):
@@ -99,30 +118,25 @@ def main():
         raise ValueError(f"{DATASET} components {data.components} differ from "
                          f"{CHECKPOINT} components {model.components}")
 
-    records, pit_rows = [], []
-    n = len(data.splits["test"])
+    mode_rows, pit_rows = [], []
+    done, n = 0, len(data.splits["test"])
     for lams, values, target, grains in data.get("test", noise="none", shuffle=False):
         for i in range(len(values)):
-            record, rows = score(model, lams[i], values[i], target[i], grains[i])
-            pit_rows += [dict(query=len(records), **r) for r in rows]
-            records.append(dict(query=len(records), **record))
-            print(f"  test {len(records)}/{n}", end="\r")
-    q = pd.DataFrame(records)
-    p = pd.DataFrame(pit_rows, columns=["query", "kind", "component", "truth", "pit"])
+            comp, grain = (x.cpu() for x in model.sample(lams[i], values[i], N_SAMPLES, seed=SEED))
+            mode_rows += [dict(query=done, **r) for r in score_modes(comp, grain, target[i], grains[i])]
+            pit_rows += [dict(query=done, **r) for r in score_pits(comp, grain, target[i], grains[i])]
+            done += 1
+            print(f"  test {done}/{n}", end="\r")
+    m, p = pd.DataFrame(mode_rows), pd.DataFrame(pit_rows)
     comp_pit, grain_pit = p.loc[p["kind"] == "comp", "pit"], p.loc[p["kind"] == "grain", "pit"]
+    table = mode_table(m)
 
-    metrics = {"n_spectra": len(q), "top_n_accuracy": float(q["top_n"].mean()),
-               "top_n_accuracy_by_n_present": {int(k): float(v) for k, v in
-                                               q.groupby("n_present")["top_n"].mean().items()},
-               "sharpness": float(q["sharpness"].mean()), "sharpness_std": float(q["sharpness"].std()),
-               "n_comp_pits": len(comp_pit), "n_grain_pits": len(grain_pit)}
-
-    line = "=" * 66
-    print(f"\n{line}\nTest split: {metrics['n_spectra']:,} spectra, {N_SAMPLES} draws each\n{line}")
-    print(f"  Top-N accuracy : {metrics['top_n_accuracy']:6.1%}")
-    for k, v in metrics["top_n_accuracy_by_n_present"].items():
-        print(f"    N = {k}        : {v:6.1%}")
-    print(f"  sharpness      : {metrics['sharpness']:.4f} ± {metrics['sharpness_std']:.4f}")
+    line = "=" * 78
+    print(f"\n{line}\nTest split: {n:,} spectra, {N_SAMPLES} draws each\n{line}")
+    print(f"  {'':10s} {'spectra':>8s} {'weight':>7s} {'Top-N':>7s} {'TV distance':>17s} {'grain dex':>17s}")
+    for name, r in table.items():
+        print(f"  {name:10s} {r['n_spectra']:8,} {r['weight']:7.2f} {r['top_n']:7.1%} "
+              f"{r['tv']:8.3f} ± {r['tv_std']:.3f}  {r['grain_dex']:8.3f} ± {r['grain_dex_std']:.3f}")
     for title, u in (("composition, present components", comp_pit), ("grain (log10 µm)", grain_pit)):
         print(f"\n  PIT histogram: {title}")
         print("\n".join(text_hist(u)))
@@ -130,11 +144,12 @@ def main():
 
     out = RESULTS_DIR / f"{Path(CHECKPOINT).stem}_{datetime.now():%Y%m%d-%H%M%S}"
     out.mkdir(parents=True)
-    q.to_parquet(out / "queries.parquet")
+    m.to_parquet(out / "modes.parquet")
     p.to_parquet(out / "pits.parquet")
     (out / "metrics.json").write_text(json.dumps(
         {"checkpoint": CHECKPOINT, "dataset": DATASET, "n_samples": N_SAMPLES, "noise": "none",
-         "metrics": metrics}, indent=1))
+         "n_spectra": n, "modes": table, "n_comp_pits": len(comp_pit), "n_grain_pits": len(grain_pit)},
+        indent=1))
     pit_figure({"Composition": comp_pit, "Grain (log µm)": grain_pit}, out / "pit_histograms.png")
     print(f"results -> {out}")
 

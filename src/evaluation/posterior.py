@@ -113,7 +113,8 @@ def modes(comp, grain, max_modes=None, reg_covar=1e-4, seed=SEED, patience=2, mi
     """Joint comp+grain BIC-GMM: each mode is a complete solution (composition + grain sizes).
 
     Fits in [comp free coords | log10(grain)] space so modes capture the full joint posterior.
-    NaN grains (absent components) are zero-filled before fitting.
+    NaN grains (absent components) are zero-filled for the fit only: a mode's grain size is the mean
+    log10 grain of its draws that contain the component.
 
     Returns list of dicts sorted by descending weight:
         {"weight", "composition" [K], "grain_um" [K] (NaN where absent), "spread"}
@@ -127,14 +128,18 @@ def modes(comp, grain, max_modes=None, reg_covar=1e-4, seed=SEED, patience=2, mi
     best = _bic_gmm(X, max_modes or Kc, reg_covar, seed, patience, min_scan)
 
     kf = comp_free.shape[1]
+    member = best.predict_proba(X)                       # [N, modes] share of each draw in each mode
+    contains = torch.isfinite(grain).cpu().numpy()       # [N, K]
     out = []
     for j in best.weights_.argsort()[::-1]:
         mu_comp = torch.as_tensor(best.means_[j, :kf], dtype=comp.dtype, device=comp.device)
         full = torch.cat([mu_comp, (1.0 - mu_comp.sum()).reshape(1)]).clamp(min=0.0)
         full = full / full.sum()
 
-        mu_log_g = torch.as_tensor(best.means_[j, kf:], dtype=comp.dtype, device=comp.device)
-        grain_um = 10.0 ** mu_log_g
+        w = member[:, j, None] * contains
+        total = w.sum(axis=0)
+        mu_log_g = np.divide((w * log_g).sum(axis=0), total, out=np.full(Kc, np.nan), where=total > 0)
+        grain_um = 10.0 ** torch.as_tensor(mu_log_g, dtype=comp.dtype, device=comp.device)
         present = full > PRESENT_THRESH
         grain_um = torch.where(present, grain_um,
                                torch.tensor(float("nan"), dtype=grain_um.dtype, device=grain_um.device))

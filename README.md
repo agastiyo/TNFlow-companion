@@ -65,13 +65,15 @@ Training needs a GPU; it isn't meant for a laptop.
 python -m src.test
 ```
 
-Scores every test-split spectrum (clean, 500 posterior draws each) and reports:
+Scores every test-split spectrum (clean, 500 posterior draws each). A Gaussian mixture splits the draws into modes, each a complete solution. For the 1st, 2nd and 3rd mode by weight, and for the best mode (closest to the true composition), it reports:
 
-- Top-N accuracy (overall and by number of components present)
-- PIT histograms for composition and log grain size: flat when calibrated, U-shaped when overconfident
-- sharpness: the mean distance between two composition draws
+- Top-N accuracy: are the mode's N largest components exactly the N present?
+- TV distance between the mode's composition and the truth
+- grain dex: mean |Δlog10 grain size| over the true components the mode contains
 
-It writes `results/<checkpoint>_<timestamp>/`: `metrics.json`, `queries.parquet` (one row per spectrum), `pits.parquet` (one row per scored component) and `pit_histograms.png`.
+and, for all draws, PIT histograms for composition and log grain size: flat when calibrated, U-shaped when overconfident.
+
+It writes `results/<checkpoint>_<timestamp>/`: `metrics.json`, `modes.parquet` (one row per mode), `pits.parquet` (one row per scored component) and `pit_histograms.png`.
 
 ## Use
 
@@ -95,7 +97,7 @@ Runs on a laptop CPU. It prints the posterior modes, proportions and grain sizes
 | `src/model/` | `tnflow.py` (the model, the loss, sampling, `load`), `tokenizer.py`, `encoder.py` (transformer and pooling), `composition_flow.py`, `grain_flow.py` |
 | `src/train.py` | Training |
 | `src/test.py` | Test-split scoring |
-| `src/evaluation/` | `metrics.py` (Top-N, PIT, sharpness), `posterior.py` (posterior summaries, mode search), `report.py` and `plots.py` (inference output) |
+| `src/evaluation/` | `metrics.py` (Top-N, TV distance, grain dex, PIT), `posterior.py` (posterior summaries, mode search), `report.py` and `plots.py` (inference output) |
 | `src/pipeline/inference.py` | Single-spectrum inference |
 | `src/config.py` | Project paths and the seed |
 
