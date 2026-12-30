@@ -19,11 +19,11 @@ MIN_GRAIN_DRAWS = 1      # draws needed to report a grain; the frequency is repo
 
 
 def detection_score(comp_draws, dim=0):
-    """comp_draws [S, ..., K] -> [..., K] score ranking components for Top-N / Top-5.
+    """comp_draws [S, ..., K] -> [..., K] score ranking components for display.
 
     Primary key is the **detection frequency**: the fraction of posterior draws in which the
     component clears ``PRESENT_THRESH`` -- i.e. is present enough that ``GrainFlow.sample``
-    gives it a grain draw instead of NaN. Top-N asks *which components are present*, so the
+    gives it a grain draw instead of NaN. The ranking asks *which components are present*, so the
     marginal detection probability is the right quantity; posterior mean abundance conflates "how
     often" with "how much" and ranks a trace species detected in every draw below one proposed
     rarely but large.
@@ -46,11 +46,7 @@ def order_by_median(comp, n=None):
 
 
 def order_by_detection(comp, n=None):
-    """comp [N, K] -> component indices by descending ``detection_score`` (top n, or all).
-
-    The same ranking key as the Top-N metric, so the "top" components a human reads off the
-    inference display are the ones the reported metric scores.
-    """
+    """comp [N, K] -> component indices by descending ``detection_score`` (top n, or all)."""
     order = detection_score(comp).argsort(descending=True)
     return order if n is None else order[:n]
 

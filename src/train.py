@@ -4,11 +4,12 @@
 
 Every epoch trains on the train split (shuffled, freshly noised), scores the val split (noised,
 unshuffled), and steps the learning rate on the val loss. The loss is the composition NLL plus the
-grain NLL. Each epoch reports, for train and val, the average loss and the Top-N accuracy (see
-src/evaluation/metrics.py; on TOPN_SAMPLES composition draws per spectrum).
+grain NLL. Each epoch reports, for train and val, the average loss, precision and recall. A
+component counts as found when more than half of N_SAMPLES composition draws contain it: src.test scores the
+posterior modes instead, but fitting them takes ~0.1 s per spectrum, hours per epoch.
 
 Two files per run, both named tnflow_<dataset>_<timestamp>:
-    checkpoints/<name>.pt    rewritten every epoch: the best-val weights so far and the four curves
+    checkpoints/<name>.pt    rewritten every epoch: the best-val weights so far and the six curves
     checkpoints/<name>.log   everything the run prints, verbatim (the in-place batch counter excepted)
 """
 
@@ -22,7 +23,7 @@ import torch
 
 from src.config import PROJECT_ROOT, SEED
 from src.dataset import SpectraDataset
-from src.evaluation.metrics import top_n_correct
+from src.evaluation.metrics import detected, precision_recall
 from src.model.tnflow import TNFlow
 
 # --- settings ------------------------------------------------------------------------------
@@ -35,7 +36,7 @@ LR_FACTOR = 0.5                     # ReduceLROnPlateau on the val loss
 LR_PATIENCE = 10
 MIN_LR = 1e-6
 GRAD_CLIP = 5.0
-TOPN_SAMPLES = 100                  # composition draws per spectrum for the Top-N accuracy
+N_SAMPLES = 100                     # composition draws per spectrum for precision and recall
 # -------------------------------------------------------------------------------------------
 
 CHECKPOINT_DIR = PROJECT_ROOT / "checkpoints"
@@ -57,11 +58,11 @@ class Tee:
 
 
 def run_epoch(model, data, split, device, optimizer=None):
-    """One pass over a split -> (average loss, Top-N accuracy). Trains when given an optimizer."""
+    """One pass over a split -> (average loss, precision, recall). Trains when given an optimizer."""
     training = optimizer is not None
     model.train(training)
     n_split = len(data.splits[split])
-    total, correct, n = 0.0, 0, 0
+    total, precision, recall, n = 0.0, 0.0, 0.0, 0
     with torch.set_grad_enabled(training):
         for batch in data.get(split, noise=NOISE, shuffle=training):
             lams, values, target, grains = (x.to(device) for x in batch)
@@ -73,14 +74,16 @@ def run_epoch(model, data, split, device, optimizer=None):
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), GRAD_CLIP)
                 optimizer.step()
-            comp = model.composition.sample(context.detach(), TOPN_SAMPLES)
-            correct += int(top_n_correct(comp, target).sum())
+            comp = model.composition.sample(context.detach(), N_SAMPLES)
+            p, r = precision_recall(detected(comp), target)
+            precision += p.sum().item()
+            recall += r.sum().item()
             total += loss.item() * len(values)
             n += len(values)
             if training:
                 progress(f"  {split} {n:,}/{n_split:,} | loss {total / n:8.3f}")
     progress("")
-    return total / n, correct / n
+    return total / n, precision / n, recall / n
 
 
 def progress(text):
@@ -112,7 +115,7 @@ def train(device, path):
     print(f"TNFlow training | {datetime.now():%Y-%m-%d %H:%M:%S} | device {device}")
     print(f"dataset {DATASET} | start {START_CHECKPOINT} | noise {NOISE} | "
           f"epochs {EPOCHS} | lr {LR} (x{LR_FACTOR} after {LR_PATIENCE} flat epochs, min {MIN_LR}) | "
-          f"grad clip {GRAD_CLIP} | Top-N draws {TOPN_SAMPLES} | seed {SEED}")
+          f"grad clip {GRAD_CLIP} | metric draws {N_SAMPLES} | seed {SEED}")
 
     # dataset: its components (names and order) fix the model's K
     data = SpectraDataset(PROJECT_ROOT / DATASET)
@@ -136,17 +139,19 @@ def train(device, path):
         optimizer, factor=LR_FACTOR, patience=LR_PATIENCE, min_lr=MIN_LR)
     print(f"checkpoint -> {path}")
 
-    curves = {"train_loss": [], "val_loss": [], "train_topn": [], "val_topn": []}
+    curves = {f"{split}_{key}": [] for split in ("train", "val") for key in ("loss", "precision", "recall")}
     best_loss, best_epoch, best_state = float("inf"), None, None
     for epoch in range(1, EPOCHS + 1):
         t0 = time.time()
-        train_loss, train_topn = run_epoch(model, data, "train", device, optimizer)
-        val_loss, val_topn = run_epoch(model, data, "val", device)
+        train_scores = run_epoch(model, data, "train", device, optimizer)
+        val_scores = run_epoch(model, data, "val", device)
+        val_loss = val_scores[0]
         scheduler.step(val_loss)
-        for key, value in zip(curves, (train_loss, val_loss, train_topn, val_topn)):
+        for key, value in zip(curves, train_scores + val_scores):
             curves[key].append(value)
-        print(f"Epoch {epoch}/{EPOCHS} | train loss {train_loss:8.3f} Top-N {train_topn:6.1%} | "
-              f"val loss {val_loss:8.3f} Top-N {val_topn:6.1%} | "
+        print(f"Epoch {epoch}/{EPOCHS} | "
+              "train loss {:8.3f} precision {:6.1%} recall {:6.1%} | ".format(*train_scores) +
+              "val loss {:8.3f} precision {:6.1%} recall {:6.1%} | ".format(*val_scores) +
               f"lr {optimizer.param_groups[0]['lr']:.1e} | {time.time() - t0:.0f}s")
 
         if val_loss < best_loss:

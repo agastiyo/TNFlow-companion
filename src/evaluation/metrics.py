@@ -1,25 +1,25 @@
-"""The metrics training and testing report: Top-N accuracy, TV distance, grain error, PIT.
+"""The metrics training and testing report: precision, recall, TV distance, grain error, PIT.
 
-    comp = model.composition.sample(context, 100)      # [S, B, K] composition draws
-    correct = top_n_correct(comp, target)               # [B] bool
-
-Top-N accuracy is the share of spectra whose N highest-ranked components are exactly the N components
-present (N differs per spectrum). Components are ranked by ``detection_score``: how often a draw
-contains them, with mean abundance only breaking ties. A posterior mode is scored as a single draw, which
-ranks its components by proportion.
+A component is present in a composition when its proportion exceeds PRESENT_THRESH, and detected in a set of
+posterior draws when more than half of them contain it.
 """
 
 import torch
 
-from src.evaluation.posterior import detection_score
+from src.model.grain_flow import PRESENT_THRESH
 
 
-def top_n_correct(comp_draws, target):
-    """comp_draws [S, B, K], target [B, K] -> [B] bool: are the top N components the N present?"""
+def detected(comp_draws):
+    """comp_draws [S, ..., K] -> [..., K] bool: is the component in more than half of the draws?"""
+    return (comp_draws > PRESENT_THRESH).float().mean(dim=0) > 0.5
+
+
+def precision_recall(found, target):
+    """found [..., K] bool, true proportions target [..., K] -> two [...] tensors: the share of the found components
+    that are present (0 if none is found), and the share of the present components that are found."""
     present = target > 0
-    n = present.sum(dim=1, keepdim=True)                               # [B, 1]
-    ranks = detection_score(comp_draws, dim=0).argsort(dim=1, descending=True).argsort(dim=1)
-    return ((ranks < n) == present).all(dim=1)
+    hits = (found & present).sum(dim=-1)
+    return hits / found.sum(dim=-1).clamp(min=1), hits / present.sum(dim=-1)
 
 
 def tv_distance(a, b):
@@ -36,3 +36,15 @@ def grain_dex(pred, truth):
 def pit(draws, truth):
     """draws [S], truth scalar -> share of draws strictly below the truth; Uniform(0, 1) when calibrated."""
     return float((draws < truth).to(draws.dtype).mean())
+
+
+def composition_pits(comp, target, rng):
+    """Draws comp [S, K], truth target [K] -> [K] PIT of each component's proportion, present or absent.
+
+    Proportions up to PRESENT_THRESH count as absent: they are set to 0 and the draw is renormalised. Draws that
+    then equal the truth (both 0, or both 1) count as below it with a random weight, one per component, which
+    keeps the PIT uniform when calibrated despite the ties."""
+    comp = comp.where(comp > PRESENT_THRESH, torch.zeros_like(comp))
+    comp = comp / comp.sum(dim=1, keepdim=True)
+    ties = (comp == target).to(comp.dtype).mean(dim=0)
+    return [pit(comp[:, c], target[c]) + rng.random() * float(ties[c]) for c in range(len(target))]

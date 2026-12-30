@@ -50,14 +50,14 @@ A spectrum has to cover 0.700–5.095 µm; Pholus and Quaoar (up to 2.4 µm) are
 python -m src.train
 ```
 
-Each epoch trains on the train split (shuffled, freshly noised), scores the val split, and steps the learning rate on the val loss. It reports the average loss and the Top-N accuracy for train and val. A run writes two files, named `tnflow_<dataset>_<timestamp>`, to `checkpoints/`:
+Each epoch trains on the train split (shuffled, freshly noised), scores the val split, and steps the learning rate on the val loss. It reports the average loss, precision and recall for train and val. A run writes two files, named `tnflow_<dataset>_<timestamp>`, to `checkpoints/`:
 
-- `.pt`: the best-val weights so far and the four curves, rewritten every epoch
+- `.pt`: the best-val weights so far and the six curves, rewritten every epoch
 - `.log`: everything the run prints, verbatim
 
 Training needs a GPU; it isn't meant for a laptop.
 
-**Top-N accuracy**: the share of spectra whose N highest-ranked components are exactly the N components present. Components are ranked by how often a posterior draw contains them (above 1%).
+**Precision and recall**: the share of the found components that are present, and the share of the present components that are found. During training a component counts as found when over half of 100 posterior draws contain it (above 1%); the test script scores posterior modes instead, which are too slow to fit every epoch.
 
 ## Evaluation
 
@@ -67,13 +67,29 @@ python -m src.test
 
 Scores every test-split spectrum (clean, 500 posterior draws each). A Gaussian mixture splits the draws into modes, each a complete solution. For the 1st, 2nd and 3rd mode by weight, and for the best mode (closest to the true composition), it reports:
 
-- Top-N accuracy: are the mode's N largest components exactly the N present?
+- precision and recall of the components found (over 1% of the mode)
 - TV distance between the mode's composition and the truth
 - grain dex: mean |Δlog10 grain size| over the true components the mode contains
 
-and, for all draws, PIT histograms for composition and log grain size: flat when calibrated, U-shaped when overconfident.
+each as the mean over the spectra with its 95% confidence interval, and, for all draws, PIT histograms for composition (components detected in over half of the draws, right or wrong) and log grain size (present components): flat when calibrated, U-shaped when overconfident.
 
-It writes `results/<checkpoint>_<timestamp>/`: `metrics.json`, `modes.parquet` (one row per mode), `pits.parquet` (one row per scored component) and `pit_histograms.png`.
+Two breakdowns of the 1st mode show where it goes wrong: TV distance by number of components present, and, by proportion (under 2% up to over 50%), the share of the components found, the error in their proportion, and the share of the reported components that are really present.
+
+It writes `results/<checkpoint>_<timestamp>/`: `metrics.json`, `modes.parquet` (one row per mode), `components.parquet` (the 1st mode, one row per component present or found), `pits.parquet` (one row per scored component) and `pit_histograms.png`.
+
+### Lookup baseline
+
+Is TNFlow more than a lookup of its training set? The baseline (`src/baseline/`) answers each test spectrum with the training spectra themselves, each weighted by its likelihood under the training noise. Like TNFlow, it isn't told the components, noise level or brightness, and the test mixtures aren't in its library.
+
+```
+python -m src.baseline.train        # choose the smoothing on the val split
+python -m src.baseline.test         # score the test split; run src.test first
+```
+
+- **Nearest match**: the true likelihood. The closest training spectrum takes nearly all the weight.
+- **Smoothed lookup**: likelihood raised to a power below 1, which spreads the weight into a usable posterior. `src.baseline.train` picks the power with the lowest TV distance on val and writes it to `checkpoints/baseline_<dataset>_<timestamp>.json`.
+
+`src.baseline.test` uses the newest baseline file and the newest `src.test` results unless told otherwise, and writes `results/<baseline>_<timestamp>/`: `poster_table.csv` (nearest match, smoothed lookup and TNFlow's mode 1, mean of every metric), `tv_by_size` and `recall_by_proportion` (a `.csv` and a `.png` each, for the same three), `pit_histograms.png` (TNFlow and the smoothed lookup), `metrics.json` (with the 95% CIs), `scores.parquet`, `components.parquet` and `pits.parquet`.
 
 ## Use
 
@@ -97,7 +113,8 @@ Runs on a laptop CPU. It prints the posterior modes, proportions and grain sizes
 | `src/model/` | `tnflow.py` (the model, the loss, sampling, `load`), `tokenizer.py`, `encoder.py` (transformer and pooling), `composition_flow.py`, `grain_flow.py` |
 | `src/train.py` | Training |
 | `src/test.py` | Test-split scoring |
-| `src/evaluation/` | `metrics.py` (Top-N, TV distance, grain dex, PIT), `posterior.py` (posterior summaries, mode search), `report.py` and `plots.py` (inference output) |
+| `src/baseline/` | The lookup baseline: `lookup.py` (likelihood and weights), `train.py` (chooses the power), `test.py` (scores it and compares with TNFlow) |
+| `src/evaluation/` | `metrics.py` (precision, recall, TV distance, grain dex, PIT), `posterior.py` (posterior summaries, mode search), `report.py` and `plots.py` (inference output) |
 | `src/pipeline/inference.py` | Single-spectrum inference |
 | `src/config.py` | Project paths and the seed |
 
