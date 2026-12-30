@@ -25,7 +25,7 @@ from src.model.tnflow import load  # noqa: E402
 from src.model.tokenizer import EDGE_TOL, GRID  # noqa: E402
 
 # --- settings ------------------------------------------------------------------------------
-CHECKPOINT = "checkpoints/tnflow_synthetic_spectra_20261224-020505.pt"
+CHECKPOINT = "checkpoints/tnflow_synthetic_spectra_20261224-213905.pt"
 N_SAMPLES = 5000                    # posterior draws
 
 # "mixture": component -> (proportion, grain size µm). Proportions must sum to 1. Each component uses
